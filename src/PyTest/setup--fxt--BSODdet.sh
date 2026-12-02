@@ -24,9 +24,9 @@ set -euxo pipefail; shopt -s inherit_errexit
 
 typeset -i mode="${1:--1}"; (($#)) && shift
 
-typeset srcRepo='RedHatQE_OpenShift-LP-QE--Tools'
-typeset srcRef='feat/add-bsod-detector'
-typeset srcURL="https://github.com/redhat-chai-bot/${srcRepo}"
+typeset srcRepo='OpenShift-LP-QE--Tools'
+typeset srcRef='main'
+typeset srcURL="https://github.com/RedHatQE/${srcRepo}"
 # GitHub prefixes each archive member with `<srcRepo>-<srcRef>` (with `/`
 #   replaced by `-`), so the sub-tree member has 3 leading path components
 #   (`<prefix>/apps/bsod-detector`) to strip.
