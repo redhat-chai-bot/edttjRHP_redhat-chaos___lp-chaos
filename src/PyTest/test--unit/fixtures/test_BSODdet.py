@@ -15,7 +15,7 @@ import fixtures.BSODdet as MUT
 # Capture the real import-time object before `TestBoundaries` replaces it.
 SOURCE_DEFAULT_CONFIG = MUT._DEF__FXT_CFG
 runID = '20261201T020304Z--01234567'
-watchScr = '/synthetic/bsodDet/src/scripts/host/watch-crash.sh'
+watchScr = '/synthetic/bsodDet/src/scripts/host/bsod-watcher.sh'
 
 
 class PathMocks:
@@ -206,6 +206,14 @@ def test__BD__VALID__WATCH_OPTS_ListsManagedAndIntentionalOptions() -> None:
     ))
 
 
+def test__BD__WATCH_SCR_NamesHostWatcherBelowInstallRoot() -> None:
+    assert (MUT._BD__WATCH_SCR == 'src/scripts/host/bsod-watcher.sh')
+
+
+def test__BD__DEF__ARMED_TIMEOUT_IsOneHourInSeconds() -> None:
+    assert (MUT._BD__DEF__ARMED_TIMEOUT == '3600')
+
+
 def test_Init_StoresRequestAndInstanceParameters() -> None:
     iPars = MUT.InstParsBSODdet(fxtCfgObj=mock.sentinel.fxtCfgObj)
     bsodDet = MUT.BSODdet(mock.sentinel.request, iPars)
@@ -240,6 +248,7 @@ def test_Watch_RunsWatcherThenReturnsRunSummary(
         spPars={'env': {
             'PATH': '/synthetic/bin',
             'HOME': '/synthetic/home',
+            'BSOD_DET__ARMED__TIMEOUT': '3600',
             'KUBECONFIG': '/synthetic/kubeconfig',
             'BSOD_DET__NS': 'synthetic-ns',
         }},
@@ -267,7 +276,7 @@ def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
 ) -> None:
     context = watchContext
     boundary = context.boundary
-    context.detCfg.watchOpts = ['--no-restart', '--interval', '10']
+    context.detCfg.watchOpts = ['--miss', '3', '--interval', '10']
     context.detCfg.bsodDetEnv = {
         'BSOD_DET__ARMED__TIMEOUT': '900',
         'PATH': '/override/bin',
@@ -278,7 +287,7 @@ def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
         SimpleNamespace(payload={'ns': 'call-ns'}),
     )
     boundary.commandRun.assert_called_once_with(
-        ExpectedCommand('--no-restart', '--interval', '10'),
+        ExpectedCommand('--miss', '3', '--interval', '10'),
         warnOnFail=False,
         spPars={'env': {
             'PATH': '/override/bin',
@@ -291,6 +300,43 @@ def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
     assert (boundary.environ == {
         'PATH': '/synthetic/bin', 'HOME': '/synthetic/home',
     })
+
+
+@pytest.mark.parametrize(('inherited', 'configured', 'expected'), [
+    pytest.param({}, {}, '3600', id='unset'),
+    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, {}, '3600', id='empty'),
+    pytest.param(
+        {'BSOD_DET__ARMED__TIMEOUT': '1200'}, {}, '1200', id='inherited',
+    ),
+    pytest.param(
+        {'BSOD_DET__ARMED__TIMEOUT': '1200'},
+        {'BSOD_DET__ARMED__TIMEOUT': '900'},
+        '900',
+        id='configured',
+    ),
+    pytest.param(
+        {'BSOD_DET__ARMED__TIMEOUT': '1200'},
+        {'BSOD_DET__ARMED__TIMEOUT': ''},
+        '3600',
+        id='configuredEmpty',
+    ),
+])
+def test_Watch_DefaultsUnsetOrEmptyArmedTimeout(
+    watchContext: SimpleNamespace,
+    inherited: dict[str, str],
+    configured: dict[str, str],
+    expected: str,
+) -> None:
+    context = watchContext
+    boundary = context.boundary
+    boundary.environ.update(inherited)
+    environ = dict(boundary.environ)
+    context.detCfg.bsodDetEnv = dict(configured)
+    context.bsodDet.Watch('vm-one')
+    env = boundary.commandRun.call_args.kwargs['spPars']['env']
+    assert (env['BSOD_DET__ARMED__TIMEOUT'] == expected)
+    assert (boundary.environ == environ)
+    assert (context.detCfg.bsodDetEnv == configured)
 
 
 def test_Watch_ResolvesOverriddenArtRootForWatcherAndOutDir(
@@ -317,6 +363,7 @@ def test_Watch_ResolvesOverriddenArtRootForWatcherAndOutDir(
         spPars={'env': {
             'PATH': '/synthetic/bin',
             'HOME': '/synthetic/home',
+            'BSOD_DET__ARMED__TIMEOUT': '3600',
             'KUBECONFIG': '/synthetic/kubeconfig',
             'BSOD_DET__NS': 'synthetic-ns',
         }},
@@ -371,7 +418,7 @@ def test_Watch_PropagatesOtherSummaryErrors(
     (['--metadata', '/other.json'], '--metadata'),
     (['--intentional'], '--intentional'),
     (
-        ['--no-restart', '--run-id', 'other', '--intentional'],
+        ['--miss', '3', '--run-id', 'other', '--intentional'],
         '--intentional, --run-id',
     ),
 ])

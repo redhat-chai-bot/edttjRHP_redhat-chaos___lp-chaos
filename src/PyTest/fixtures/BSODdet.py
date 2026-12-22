@@ -2,7 +2,9 @@
 BSOD Detector (BSODdet) Fixture for Windows guest crash detection.
 
 Detect a suspected Windows Blue Screen of Death (BSOD) on a VM of the Cluster
-Under Test (CUT) and collect its evidence through the BSOD Detector watcher.
+Under Test (CUT) and collect its evidence through the BSOD Detector watcher
+(`src/scripts/host/bsod-watcher.sh`). The Fixture never runs the detector's
+pipeline runner (`src/scripts/bsod-pipeline/bsod-runner.sh`).
 
 Dependencies:
   - Stand-alone packages:
@@ -49,6 +51,11 @@ _BD__VALID__WATCH_OPTS = (
     '--ns', '--vm', '--out', '--evidence-mount', '--run-id', '--metadata',
     '--intentional',
 )
+# The detection and evidence entry point, rel. to `fxtInf.rootPath.bsodDet`.
+#   The pipeline runner is not used: it also patches the VM libvirt domain.
+_BD__WATCH_SCR = 'src/scripts/host/bsod-watcher.sh'
+# The watcher has no armed observation deadline default of its own.
+_BD__DEF__ARMED_TIMEOUT = '3600'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,16 +97,18 @@ class BSODdet:
         '''
         Watch a VM for a suspected BSOD and collect its evidence.
 
-        Run the BSOD Detector watcher (`src/scripts/host/watch-crash.sh`) in
-        its default (natural crash) mode, and block until it exits:
+        Run the BSOD Detector watcher (`_BD__WATCH_SCR`) in its passive
+        (natural crash) mode, and block until it exits:
         ```bash
-        watch-crash.sh --ns <ns> --vm <vmName> --out <artRoot> \\
+        bsod-watcher.sh --ns <ns> --vm <vmName> --out <artRoot> \\
             --evidence-mount <artRoot> --run-id <runID> <watchOpts>...
         ```
-        Without `--metadata`, the watcher runs its own preflight first. It
-        exits after a corroborated crash has been handled, or after its armed
-        observation phase (`BSOD_DET__ARMED__TIMEOUT`, default: 3600 sec.)
-        ends without a crash.
+        Without `--metadata`, the watcher runs its own preflight
+        (`preflight-rhov.sh`) first. It exits after a crash it decided to
+        capture has been handled, or after its armed observation phase
+        (`BSOD_DET__ARMED__TIMEOUT`, default when unset or empty:
+        `_BD__DEF__ARMED_TIMEOUT` sec.) ends without a capture decision, or
+        earlier on a failed check or ambiguous crash evidence.
 
         See `docs/guide--BSODdet.md` for prerequisites, side effects and
         artifacts.
@@ -143,11 +152,15 @@ class BSODdet:
         )
         # Match the watcher's output directory for this run.
         outDir = artRoot / runID
+        watchEnv = {**os.environ, **detCfg.bsodDetEnv}
+        watchEnv['BSOD_DET__ARMED__TIMEOUT'] = (
+            watchEnv.get('BSOD_DET__ARMED__TIMEOUT') or _BD__DEF__ARMED_TIMEOUT
+        )
         result = CmdExec().Run(
             [
                 str(
                     Path(fxtCfg.fxtInf.rootPath.bsodDet).resolve() /
-                    'src/scripts/host/watch-crash.sh'
+                    _BD__WATCH_SCR
                 ),
                 '--ns', fxtCfg.ns,
                 '--vm', vmName,
@@ -158,8 +171,7 @@ class BSODdet:
             ],
             warnOnFail=False,
             spPars={'env': {
-                **os.environ,
-                **detCfg.bsodDetEnv,
+                **watchEnv,
                 'KUBECONFIG': str(fxtCfg.kCfg),
                 'BSOD_DET__NS': fxtCfg.ns,
             }},
@@ -228,12 +240,15 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
                     `BSOD_DET__EVIDENCE__MOUNT` Env. Var. value (default:
                     `'/tmp/persistent-bsod-evidence'`)).
                   - watchOpts:
-                    Additional watcher option strings, e.g. `['--no-restart']`
-                    (default: `[]`). Options set by the fixture, `--metadata`
-                    and `--intentional` are rejected.
+                    Additional watcher option strings, e.g.
+                    `['--interval', '10']` (default: `[]`). Options set by the
+                    fixture, `--metadata` and `--intentional` are rejected.
                   - bsodDetEnv:
                     Additional Env. Var. (string values) for the watcher, e.g.
-                    `BSOD_DET__SNAPSHOT__CLASS` (default: `{}`).
+                    `BSOD_DET__SNAPSHOT__CLASS` (default: `{}`). Applied over
+                    the inherited environment; then an unset or empty
+                    `BSOD_DET__ARMED__TIMEOUT` is set to
+                    `_BD__DEF__ARMED_TIMEOUT`.
                 NOTE:
                   - A rel. path as value of the above Env. Var. will be
                     resolved against CWD during construction of
