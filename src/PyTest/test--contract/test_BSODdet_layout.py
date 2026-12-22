@@ -1,7 +1,7 @@
 '''
 Layout contract tests for the `fxtBSODdet` Fixture, not isolated Python units.
 
-These tests read the real Fixture and installer, and run the installer
+These tests read the real Fixture, installer and guide, and run the installer
 with an inert local `curl` stand-in that serves a synthetic archive. No
 network, cluster or VM is used, and no BSOD Detector file is vendored.
 '''
@@ -22,6 +22,7 @@ from fixtures import BSODdet
 
 
 PYTEST_ROOT = Path(__file__).parents[1]
+GUIDE = PYTEST_ROOT / 'docs/guide--BSODdet.md'
 # The installer, disabled (`.sh.0`) until it is renamed to be enabled.
 SETUP_SCR_NAMES = ('setup--fxt--BSODdet.sh.0', 'setup--fxt--BSODdet.sh')
 SRC_URL = (
@@ -184,9 +185,16 @@ def test_SetupFxtBSODdet_KeepsExistingInstallWithoutFixtureWatcher(
     )
 
 
+def test_GuideBSODdet_NamesFixtureWatcher() -> None:
+    assert (
+        f'`{BSODdet._BD__WATCH_SCR}`' in GUIDE.read_text(encoding='utf-8')
+    )
+
+
 @pytest.mark.parametrize('getPath', [
     pytest.param(lambda: Path(BSODdet.__file__), id='fixture'),
     pytest.param(SetupScr, id='installer'),
+    pytest.param(lambda: GUIDE, id='guide'),
 ])
 def test_BSODdet_NamesNoRetiredDetectorPath(
     getPath: Callable[[], Path],

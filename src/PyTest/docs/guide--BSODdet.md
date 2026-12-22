@@ -1,25 +1,84 @@
 # BSOD Detector Fixture
 
 Use `fxtBSODdet` to detect a suspected Windows Blue Screen of Death (BSOD) on a VM of the Cluster Under Test (CUT) and collect its evidence through the BSOD
-Detector watcher (`watch-crash.sh`). The fixture is diagnostic only: it does not inject crashes, and the setup does not install the detector's crash injector.
-The installed watcher helper `guest-agent.py` also has an `exec-crash` sub-command, which the fixture never calls. The fixture does not provision or prepare
-the VM, nor undo the changes made by the watcher.
+Detector watcher (`src/scripts/host/bsod-watcher.sh`). The fixture is diagnostic only: it does not inject crashes, the detector tree it uses ships no crash
+injector, and its guest bridge (`src/scripts/host/bridge--host-guest.py`) has no dedicated crash command. The fixture does not provision or prepare the VM,
+nor undo the changes made by the watcher.
+
+
+## Detector Layout and Pipeline
+
+The fixture follows the `apps/bsod-detector` layout of the BSOD Detector in
+[RedHatQE/OpenShift-LP-QE--Tools pull request #24](https://github.com/RedHatQE/OpenShift-LP-QE--Tools/pull/24) (reference material, not yet on `main`).
+Paths are relative to `fxtInf.rootPath.bsodDet`:
+
+| Path                                                | Role                                                                             | Fixture use      |
+|-----------------------------------------------------|----------------------------------------------------------------------------------|------------------|
+| `src/scripts/bsod-pipeline/bsod-runner.sh`          | Entry point: preflight, a libvirt domain patch, the watcher, final checks.       | Not run          |
+| `src/scripts/host/bsod-watcher.sh`                  | Preflight (without `--metadata`), arm, watch, then capture, VM stop, extraction. | Run by `Watch()` |
+| `src/scripts/host/preflight-rhov.sh`                | Fail-closed preflight; writes `recovery-metadata.json`.                          | Via the watcher  |
+| `src/scripts/host/extract--guest-os--crash-info.sh` | Offline extraction from the stopped guest disk.                                  | Via the watcher  |
+| `src/scripts/host/bridge--host-guest.py`            | Only guest path of preflight and watcher (`ping`, `exec`, `put`, `psfile`).      | Via both         |
+| `src/scripts/host/reliability.py`                   | Disk mapping; crash decision; artifact checks; `evidence-summary.json`.          | Via both         |
+| `src/scripts/host/collect-host-signals.sh`          | Host-side KVM and Hyper-V crash correlation signals.                             | Via the watcher  |
+
+The pipeline runner is the detector's documented entry point, but besides the preflight and the watcher it tries (best effort, non-fatal) to hot-add a
+`pvpanic-pci` device and to redefine the VM libvirt domain with `on_crash=preserve` inside the virt-launcher Pod. That domain change is neither detection nor
+evidence collection, so the fixture runs the watcher directly, without `--metadata`, which the detector supports as a fresh run: the watcher runs the
+preflight itself in the new run directory `<artRoot>/<runID>`. A fixture run therefore has none of the runner's settings defaults (see
+[Configuration](#configuration)), pre-crash copies (`pre-bsod-domain.xml`, `vmi-spec.json`) or final Stopped check, and the guest gets no `pvpanic-pci`
+device from it, so a KubeVirt `Panicked` event depends on the VM's own definition. Without that event, after `--miss` missed guest agent pings, the watcher
+decides to capture when the VMI is Running or Scheduled, its launcher Pod exists and the domain state is crashed, paused, pmsuspended or running; otherwise
+it exits early with a `detection` stage error.
+
+```mermaid
+sequenceDiagram
+  participant Test as PyTest test
+  participant Fixture as fxtBSODdet
+  participant Watch as BSODdet.Watch
+  participant Watcher as bsod-watcher.sh
+  participant Preflight as preflight-rhov.sh
+  participant Extract as extract--guest-os--crash-info.sh
+  Test->>Fixture: request the fixture
+  Fixture-->>Test: yield the settings and a BSODdet
+  Test->>Watch: Watch(vmName, overrides)
+  Watch->>Watcher: --ns, --vm, --out, --evidence-mount, --run-id, watchOpts
+  Watcher->>Preflight: check the target into artRoot/runID
+  Preflight-->>Watcher: recovery-metadata.json
+  Watcher->>Watcher: arm (--ready-file), then watch
+  alt Capture decision before the armed deadline
+    Watcher->>Watcher: capture the evidence, then stop the VM
+    Watcher->>Extract: extract the guest files offline
+    Extract-->>Watcher: guest-fs--crash-info--PARTITION.tgz
+  else Ambiguous crash evidence, or armed deadline without a crash
+    Watcher->>Watcher: record the detection stage error
+  end
+  Watcher-->>Watch: exit status and evidence-summary.json
+  Watch-->>Test: result, runID, outDir and summary
+```
 
 
 ## Prerequisites
 
-  - The fixture uses the BSOD Detector at `fxtInf.rootPath.bsodDet` (default: `vendor/bsodDet` under the PyTest root). `setup.sh` installs it: it runs
-    `setup--fxt--BSODdet.sh`, which extracts only the
-    [`apps/bsod-detector`](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/tree/feat/add-bsod-detector/apps/bsod-detector) sub-tree,
-    without `src/scripts/crash-injector/`, of the public `feat/add-bsod-detector` branch archive into
-    `IENG_PYTEST____FXT__BSODDET____DEF_FXT_CFG__ROOTPATH_BSODDET` (relative paths resolve from the PyTest root). The setup verifies the extraction in a
-    temporary directory before renaming it into place, so a failed setup leaves no partial installation. It keeps an existing directory, or replaces it with
-    mode `1` only after the new one is verified. It installs no dependencies.
-  - The watcher and its preflight run on the test runner host. Among others, they need `oc`, `virtctl` (with `memory-dump` and `vmexport`), `jq`, `setsid`,
-    `findmnt`, and `python3` able to import `Evtx` (python-evtx) and `volatility3`. `setup.sh` does not check or install them.
-  - Among others, the preflight requires a Windows VM with the QEMU guest agent, `runStrategy: Manual` and a block-mode guest disk PVC, a VolumeSnapshotClass,
-    a digest-pinned recovery image, a dedicated memory-dump PVC and a persistent evidence mount (`fxtInf.bsodDetCfg.artRoot`). See `README.md` and
-    `src/scripts/host/README.md` under the install path for the complete requirements.
+  - The fixture uses the BSOD Detector at `fxtInf.rootPath.bsodDet` (default: `vendor/bsodDet` under the PyTest root). Its installer is disabled:
+    `setup.sh` runs only `setup--fxt--*.sh`, so it skips `setup--fxt--BSODdet.sh.0` until `apps/bsod-detector` is on the `main` branch of
+    [RedHatQE/OpenShift-LP-QE--Tools](https://github.com/RedHatQE/OpenShift-LP-QE--Tools), when the installer is renamed to `setup--fxt--BSODdet.sh`. Until
+    then, place an `apps/bsod-detector` tree there yourself, e.g. from the
+    [reference branch](https://github.com/redhat-chai-bot/RedHatQE_OpenShift-LP-QE--Tools/tree/feat/add-bsod-detector/apps/bsod-detector) of pull request
+    #24 (reference material only).
+  - Once enabled, the installer downloads the public `main` branch archive of `RedHatQE/OpenShift-LP-QE--Tools` (no authentication) and extracts only its
+    `apps/bsod-detector` sub-tree into `IENG_PYTEST____FXT__BSODDET____DEF_FXT_CFG__ROOTPATH_BSODDET` (relative paths resolve from the PyTest root). It
+    checks the extraction in a temporary directory before renaming it into place: it must hold an executable `src/scripts/host/bsod-watcher.sh` and no
+    `src/scripts/crash-injector/` (excluded should an older tree have one), so a failed setup leaves no partial installation. It keeps an existing directory,
+    or replaces it with mode `1` only after the new one is checked. It installs no dependencies.
+  - The watcher and its preflight run on the test runner host. Among others, they need `oc`, `virtctl` (with `memory-dump`, `vmexport`, `vnc`, `stop` and
+    `guestfs`), `jq`, `python3`, `setsid`, `timeout`, `stat`, `findmnt`, `numfmt`, `realpath`, `sha256sum` and `sync`. `setup.sh` does not check or install
+    them.
+  - Among others, the preflight requires a disposable Windows VM with a responding QEMU guest agent, `runStrategy: Manual`, a Running VMI and a Block-mode
+    system disk PVC, the guest crash dump settings and page file of `src/scripts/guest/README.md` (it only checks them), a VolumeSnapshotClass matching the
+    disk provisioner, the RBAC it checks, and a persistent evidence filesystem for `fxtInf.bsodDetCfg.artRoot`. The guestfs image defaults to the
+    digest-pinned one of `src/data/guestfs-image.json`. See `README.md`, `src/scripts/host/README.md` and `src/scripts/bsod-pipeline/README.md` under the
+    install path for the complete requirements.
 
 
 ## Minimal Usage
@@ -60,13 +119,21 @@ acceptance test. See the complete [Fixture Configuration and Parametrization, an
   - Configure via indirect parametrization with `ns`, `kCfg`, `testPars`, and nested `NamedDict` settings. The `ns` is the Namespace of the watched VM and
     the `kCfg` is passed to the watcher as `KUBECONFIG`. Use absolute paths. The `fxtInf.rootPath.bsodDet` and `fxtInf.bsodDetCfg.artRoot` (artifact root) take
     `pathlib.Path` values: `NamedDict` merges reject a `str` there.
-  - The `Watch(vmName, **fxtCfgArgs)` runs `watch-crash.sh --ns <ns> --vm <vmName> --out <artRoot> --evidence-mount <artRoot> --run-id <runID>`
-    followed by `fxtInf.bsodDetCfg.watchOpts`, in the inherited environment updated by `fxtInf.bsodDetCfg.bsodDetEnv` and then `KUBECONFIG`. Call overrides
-    apply to that call only, and matching lists append. Without `--metadata`, the watcher runs its own preflight first. The `artRoot` is resolved before it is
-    passed as both `--out` and `--evidence-mount`.
-  - Supply the detector settings as string values through `bsodDetEnv`, e.g. `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__RECOVERY__IMAGE`,
-    `BSOD_DET__MEMORY__DUMP_PVC`, `BSOD_DET__EVIDENCE__STORAGE_ID`, `BSOD_EVIDENCE_VOLUME_KIND` and `BSOD_DET__ARMED__TIMEOUT`, or through `watchOpts`, e.g.
-    `--snap-class`, `--interval`, `--miss`, `--ready-file` and `--no-restart`. The options set by the fixture, `--metadata` and `--intentional` are rejected.
+  - The `Watch(vmName, **fxtCfgArgs)` runs `bsod-watcher.sh --ns <ns> --vm <vmName> --out <artRoot> --evidence-mount <artRoot> --run-id <runID>`
+    followed by `fxtInf.bsodDetCfg.watchOpts`, in the inherited environment updated by `fxtInf.bsodDetCfg.bsodDetEnv`, then by the deadline default below,
+    `KUBECONFIG` and `BSOD_DET__NS`. Call overrides apply to that call only, and matching lists append. Without `--metadata`, the watcher runs its own
+    preflight first. The `artRoot` is resolved before it is passed as both `--out` and `--evidence-mount`.
+  - The watcher has no armed deadline default of its own, so the fixture sets `BSOD_DET__ARMED__TIMEOUT` to `3600` when it is unset or empty after
+    `bsodDetEnv` is applied. The watcher reads `BSOD_DET__TIMEOUT__ARMED` before `BSOD_DET__ARMED__TIMEOUT`, so a non-empty inherited or configured
+    `BSOD_DET__TIMEOUT__ARMED` takes precedence.
+  - Supply the detector settings as string values through `bsodDetEnv`, e.g. `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__GUEST_FS__CTR_IMG` (digest-pinned),
+    `BSOD_DET__MEMORY__DUMP_PVC`, `BSOD_DET__EVIDENCE__STORAGE_ID`, `BSOD_DET__EVIDENCE__VOLUME_KIND` and `BSOD_DET__ARMED__TIMEOUT`, or through `watchOpts`,
+    e.g. `--snap-class`, `--interval`, `--miss` and `--ready-file`. The detector refuses the deprecated `BSOD_DET__RECOVERY__IMAGE` unless it names the same
+    image as `BSOD_DET__GUEST_FS__CTR_IMG`, and accepts the deprecated `--no-restart` as a no-op. The options set by the fixture, `--metadata` and
+    `--intentional` are rejected.
+  - Without the pipeline runner, nothing defaults `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__MEMORY__DUMP_PVC`, `BSOD_DET__EVIDENCE__STORAGE_ID` and
+    `BSOD_DET__EVIDENCE__VOLUME_KIND` (or their options): the preflight requires them. The preflight time limit is 300 seconds
+    (`BSOD_DET__PREFLIGHT__TIMEOUT`; the runner uses 1800).
   - The `Watch` blocks until the watcher exits. To observe a workload, call it from another thread, and start the workload once the watcher is armed: pass
     a new `--ready-file` path per call, as above, and wait until the watcher creates that file or ends. It never removes an existing file.
 
@@ -75,22 +142,25 @@ acceptance test. See the complete [Fixture Configuration and Parametrization, an
 
 The `Watch` returns `result` (the watcher `CmdRes`), `runID` (`YYYYMMDDTHHmmssZ--<hex>`), `outDir` (the resolved `<artRoot>/<runID>`) and `summary`
 (the parsed `evidence-summary.json`, or `None` if the watcher did not write it, e.g. on an early preflight failure). A non-zero exit status alone does not
-mean a crash: the watcher also writes a summary and exits non-zero, with a `detection` stage error, when its armed observation phase
-(`BSOD_DET__ARMED__TIMEOUT`, default: 3600 seconds) ends without a corroborated crash. Inspect `summary` (`ok`, `stageErrors`,
+mean a crash: the watcher also writes a summary and exits non-zero, with a `detection` stage error, when the crash evidence is ambiguous or its armed
+observation phase (`BSOD_DET__ARMED__TIMEOUT`, default: 3600 seconds) ends without a capture decision. Inspect `summary` (`ok`, `stageErrors`,
 `missingRequiredArtifactTypes`, `invalidArtifacts`) and `outDir` (`watcher.log`, `stage-errors.jsonl`) before asserting.
 
-With the current detector branch, `summary.ok` is not `true` in the natural crash mode the fixture uses, so the watcher exits non-zero even after capturing a
-crash: that mode still requires `checksums`, `parse-dump-header.json` and `events.json`, which the detector extractor no longer produces. The detector
-`README.md` documents its validation policy and current limitations.
+The watcher summary (`natural-rhov` mode) requires the screenshot, memory, log, JSON and archive artifacts, so `summary.ok` is `true` only when the
+extraction left one new complete `guest-fs--crash-info--<partition>.tgz` and no stage failed. The detector `README.md` documents its validation policy and
+current limitations.
 
 The fixture restores nothing and retains each run directory. The watcher and its preflight change the CUT and the VM. Among others, the preflight can create
-the memory-dump and evidence PVCs, runs a temporary probe Pod, applies the guest crash-dump registry settings, and can try to install the QEMU guest agent.
-After a detected crash, the watcher captures memory through a VirtualMachineExport, stops the VM, copies guest files through a `virtctl guestfs` Pod and
-restarts the VM (unless `--no-restart`). Watch only disposable VMs in an authorized, disposable CUT.
+the memory-dump and evidence PVCs, runs and deletes a temporary probe Pod, and leaves its read-only crash settings validator and `crash-control.json` in the
+guest `C:\Windows\Temp`; it installs nothing on the guest and changes no guest setting. After a capture decision, the watcher captures a screenshot, the
+domain XML, host signals and a KubeVirt memory dump to the memory-dump PVC, downloaded through a VirtualMachineExport that it deletes afterwards. It then
+stops the VM and copies guest files through a `virtctl guestfs` Pod. It never restarts the VM, so a VM it stopped is left Stopped. It exits without stopping
+the VM when the screenshot, host signal or dump monitor capture fails, the crash evidence is ambiguous, or the armed deadline passes. Watch only disposable
+VMs in an authorized, disposable CUT.
 
 
 ## Best Practices
 
   - The framework [Best Practices](../README.md#best-practices) apply.
   - Review the detector side effects before watching a VM.
-  - Keep crash injection out of this fixture: it is diagnostic only.
+  - Keep crash injection and VM domain changes out of this fixture: it is diagnostic only, so it runs the watcher, not the pipeline runner.
