@@ -171,7 +171,8 @@ the `FooBar` signature unchanged.
 
 ## Test Locations
 
-Use `test--unit/` for isolated Python-module tests, `test--contract/` for offline template contracts, and `test--suites/` for live CUT scenarios.
+Use `test--unit/` for isolated Python-module tests, `test--contract/` for offline contracts of real templates and setup scripts, and `test--suites/` for
+live CUT scenarios.
 
 Tests MUST be invoked via `python -m pytest ...`. Direct invocation via `pytest ...` MUST NOT be used. See
 [LibInVenv module documentation](libs/Utils/LibInVenv.py) for details.
@@ -195,10 +196,13 @@ python -m pytest -c pytest--unit.ini test--unit/
 ```
 
 
-### Offline Template Contract Tests
+### Offline Contract Tests
 
 The VM-template contracts are in [`test--contract/test_YAML_confTemplate.py`](test--contract/test_YAML_confTemplate.py). They read the template under
 `conf/VM/` and use real Jinja rendering and YAML parsing, rather than mocking those collaborators as isolated unit tests do.
+
+The `fxtBSODdet` layout contracts are in [`test--contract/test_BSODdet_layout.py`](test--contract/test_BSODdet_layout.py). They run the BSOD Detector
+installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils.
 
 Use `pytest--contract.ini` to select them explicitly.
 ```bash

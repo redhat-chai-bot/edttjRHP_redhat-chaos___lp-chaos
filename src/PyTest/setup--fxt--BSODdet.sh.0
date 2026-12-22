@@ -1,9 +1,14 @@
 #!/bin/bash
 # Install the BSOD Detector for the `fxtBSODdet` Fixture.
 #
+# Disabled: `setup.sh` runs only `setup--fxt--*.sh`. Rename this script to
+#   `setup--fxt--BSODdet.sh` once `apps/bsod-detector` is on the default branch.
+#
 # Download the public default branch archive (no authentication) and extract
-#   only its `apps/bsod-detector` sub-tree, without the crash injector
-#   (`src/scripts/crash-injector/`), into the Fixture install path.
+#   only its `apps/bsod-detector` sub-tree into the Fixture install path. The
+#   extraction must hold the watcher the Fixture runs
+#   (`src/scripts/host/bsod-watcher.sh`, executable) and no crash injector
+#   (`src/scripts/crash-injector/`, excluded should an older tree have it).
 # Relative paths are resolved from this script directory.
 #
 # Arg.:
@@ -25,6 +30,8 @@ typeset -i mode="${1:--1}"; (($#)) && shift
 
 typeset gitURLns= gitRepo= gitRef=
 typeset srcURL= instPath= pfxTree= subTree=
+# The watcher the Fixture runs (`_BD__WATCH_SCR` in `fixtures/BSODdet.py`).
+typeset watchScr='src/scripts/host/bsod-watcher.sh'
 typeset -i doInst=0 doClean=0
 typeset -a eArr=()
 typeset -A instInfoArr=(
@@ -71,6 +78,9 @@ for gitRepo in "${!instInfoArr[@]}"; do
                 "${subTree}"
         }
         [ ! -e "${tmpDir}/src/scripts/crash-injector" ]
+        # Layout check: one test per line, so a failure stops the install.
+        [ -f "${tmpDir}/${watchScr}" ]
+        [ -x "${tmpDir}/${watchScr}" ]
         # No trailing `/`: `instPath` itself is removed, not resolved.
         ((doClean)) && rm -rf -- "${instPath:?}"
         mv -T -- "${tmpDir}" "${instPath}"
