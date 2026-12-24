@@ -205,6 +205,10 @@ The `fxtBSODdet` layout contracts are in [`test--contract/test_BSODdet_layout.py
 installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils. The `mv`
 and `rm` stand-ins fail or interrupt selected calls to check that the existing install is kept.
 
+The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
+synthetic archive served by an inert local `curl` stand-in, with inert `pip` and `envsubst` stand-ins and no network, and need `bash`, GNU `tar`, `gzip`
+and GNU coreutils. They check the archive URL and run no Krkn code.
+
 Use `pytest--contract.ini` to select them explicitly.
 ```bash
 python -m pytest -c pytest--contract.ini

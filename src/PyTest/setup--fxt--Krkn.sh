@@ -59,7 +59,9 @@ command -v envsubst 1> /dev/null || {
 for gitRepo in "${!instInfoArr[@]}"; do
     eval "eArr=${instInfoArr[${gitRepo}]}"
     gitURLns="${eArr[0]}"; gitRef="${eArr[1]}"; instPath="${eArr[2]%/}"
-    srcURL="${gitURLns}/${gitRepo}/archive/${gitRef}.tar.gz"
+    # Git allows `#` in a ref, but a URL fragment starts with it and is not
+    #   sent, so percent-encode it in the URL only (no other character).
+    srcURL="${gitURLns}/${gitRepo}/archive/${gitRef//\#/%23}.tar.gz"
     # GitHub prefixes each archive member with `<gitRepo>-<gitRef>` (with `/`
     #   replaced by `-` and strip leaving `v` in vX[.Y[.Z]]).
     # A caveat with using commit SHA as `gitRef`, a full 40 char. SHA MUST be
