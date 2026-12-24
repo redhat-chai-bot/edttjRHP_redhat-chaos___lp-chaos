@@ -54,7 +54,7 @@ sequenceDiagram
     Watcher->>Watcher: record the detection stage error
   end
   Watcher-->>Watch: exit status and evidence-summary.json
-  Watch-->>Test: result, runID, outDir and summary
+  Watch-->>Test: result, runID, outDir, summary and summaryErr
 ```
 
 
@@ -143,8 +143,11 @@ acceptance test. See the complete [Fixture Configuration and Parametrization, an
 
 ## Results, Side Effects and Artifacts
 
-The `Watch` returns `result` (the watcher `CmdRes`), `runID` (`YYYYMMDDTHHmmssZ--<hex>`), `outDir` (the resolved `<artRoot>/<runID>`) and `summary`
-(the parsed `evidence-summary.json`, or `None` if the watcher did not write it, e.g. on an early preflight failure). A non-zero exit status alone does not
+The `Watch` returns `result` (the watcher `CmdRes`), `runID` (`YYYYMMDDTHHmmssZ--<hex>`), `outDir` (the resolved `<artRoot>/<runID>`), `summary` (the
+parsed `evidence-summary.json` object) and `summaryErr`. Both `summary` and `summaryErr` are `None` if the watcher did not write the summary, e.g. on an
+early preflight failure. If the written summary is unreadable or invalid (not UTF-8, not JSON, too deeply nested, or not a JSON object), `summary` is
+`None` and `summaryErr` holds the `OSError`, `RecursionError` or `ValueError`, which is also logged: the other values remain available for inspection. A
+non-zero exit status alone does not
 mean a crash: the watcher also writes a summary and exits non-zero, with a `detection` stage error, when the crash evidence is ambiguous or its armed
 observation phase (`BSOD_DET__ARMED__TIMEOUT`, default: 3600 seconds) ends without a capture decision. Inspect `summary` (`ok`, `stageErrors`,
 `missingRequiredArtifactTypes`, `invalidArtifacts`) and `outDir` (`watcher.log`, `stage-errors.jsonl`) before asserting.

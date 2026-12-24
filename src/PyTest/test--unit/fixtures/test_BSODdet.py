@@ -1,6 +1,7 @@
 import dataclasses
 from datetime import timezone
 import importlib
+import json
 from pathlib import Path, PurePosixPath
 import sys
 from types import SimpleNamespace
@@ -264,11 +265,14 @@ def test_Watch_RunsWatcherThenReturnsRunSummary(
         runID=runID,
         outDir=context.outDir,
         summary=boundary.summary,
+        summaryErr=None,
     ))
     assert (result.result is boundary.cmdRes)
     assert (result.runID == runID)
     assert (result.outDir is context.outDir)
     assert (result.summary is boundary.summary)
+    assert (result.summaryErr is None)
+    boundary.logs.warning.assert_not_called()
 
 
 def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
@@ -389,24 +393,103 @@ def test_Watch_ReturnsNoSummaryWhenWatcherWroteNone(
     assert (result.result is context.boundary.cmdRes)
     assert (result.outDir is context.outDir)
     assert (result.summary is None)
+    # An absent summary is not an error.
+    assert (result.summaryErr is None)
+    context.boundary.logs.warning.assert_not_called()
 
 
-@pytest.mark.parametrize('error', [
-    PermissionError('synthetic read failure'),
-    ValueError('synthetic parse failure'),
+@pytest.mark.parametrize(('readError', 'parseError'), [
+    pytest.param(
+        PermissionError('synthetic read failure'), None, id='permission',
+    ),
+    pytest.param(
+        IsADirectoryError('synthetic read failure'), None, id='directory',
+    ),
+    pytest.param(
+        UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic decode failure'),
+        None,
+        id='notUTF8',
+    ),
+    pytest.param(
+        None,
+        json.JSONDecodeError('synthetic parse failure', 'canned', 0),
+        id='notJSON',
+    ),
+    pytest.param(
+        None, RecursionError('synthetic nesting failure'), id='tooDeep',
+    ),
 ])
-def test_Watch_PropagatesOtherSummaryErrors(
+def test_Watch_ReturnsRunWithSummaryErrOnUnreadableOrInvalidSummary(
     watchContext: SimpleNamespace,
-    error: Exception,
+    readError: Exception | None,
+    parseError: Exception | None,
 ) -> None:
     context = watchContext
-    if isinstance(error, PermissionError):
-        context.summaryFile.read_text.side_effect = error
-    else: context.boundary.loads.side_effect = error
-    with pytest.raises(type(error)) as raised:
+    boundary = context.boundary
+    error = readError or parseError
+    context.summaryFile.read_text.side_effect = readError
+    boundary.loads.side_effect = parseError
+    result = context.bsodDet.Watch('vm-one')
+    boundary.commandRun.assert_called_once()
+    assert (boundary.loads.call_count == (0 if readError else 1))
+    assert (boundary.namedDict.call_args_list[-1] == mock.call(
+        result=boundary.cmdRes,
+        runID=runID,
+        outDir=context.outDir,
+        summary=None,
+        summaryErr=error,
+    ))
+    assert (result.result is boundary.cmdRes)
+    assert (result.runID == runID)
+    assert (result.outDir is context.outDir)
+    assert (result.summary is None)
+    assert (result.summaryErr is error)
+    boundary.logs.warning.assert_called_once_with(
+        'Unreadable or invalid evidence summary '
+        f'`/synthetic/evidence/{runID}/evidence-summary.json`: {error!r}.'
+    )
+
+
+@pytest.mark.parametrize(('parsed', 'typeName'), [
+    pytest.param(None, 'NoneType', id='null'),
+    pytest.param([], 'list', id='array'),
+    pytest.param('text', 'str', id='string'),
+])
+def test_Watch_ReturnsRunWithSummaryErrOnNonObjectSummary(
+    watchContext: SimpleNamespace,
+    parsed: object,
+    typeName: str,
+) -> None:
+    context = watchContext
+    boundary = context.boundary
+    boundary.loads.return_value = parsed
+    result = context.bsodDet.Watch('vm-one')
+    boundary.loads.assert_called_once_with('canned-summary-text')
+    assert (result.result is boundary.cmdRes)
+    assert (result.runID == runID)
+    assert (result.outDir is context.outDir)
+    # A JSON `null` is not mistaken for an absent summary.
+    assert (result.summary is None)
+    assert (type(result.summaryErr) is ValueError)
+    assert (str(result.summaryErr) == f'Not a JSON object: `{typeName}`.')
+    boundary.logs.warning.assert_called_once_with(
+        'Unreadable or invalid evidence summary '
+        f'`/synthetic/evidence/{runID}/evidence-summary.json`: '
+        f'{result.summaryErr!r}.'
+    )
+
+
+def test_Watch_PropagatesOtherSummaryErrors(
+    watchContext: SimpleNamespace,
+) -> None:
+    context = watchContext
+    error = TypeError('synthetic unexpected failure')
+    context.boundary.loads.side_effect = error
+    with pytest.raises(TypeError) as raised:
         context.bsodDet.Watch('vm-one')
     assert (raised.value is error)
     context.boundary.commandRun.assert_called_once()
+    context.boundary.logs.warning.assert_not_called()
 
 
 @pytest.mark.parametrize(('watchOpts', 'listed'), [

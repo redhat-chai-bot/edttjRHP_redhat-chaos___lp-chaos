@@ -125,8 +125,13 @@ class BSODdet:
               - runID:      The watcher run ID (`YYYYMMDDTHHmmssZ--<hex>`).
               - outDir:     The resolved run evidence dir.
                             (`<artRoot>/<runID>`).
-              - summary:    The parsed `evidence-summary.json` of this run, or
-                            `None` when the watcher did not write it.
+              - summary:    The parsed `evidence-summary.json` of this run (a
+                            JSON object), or `None` when the watcher did not
+                            write it or `summaryErr` is set.
+              - summaryErr: `None`, or the exception (an `OSError`, a
+                            `RecursionError` or a `ValueError`) that made the
+                            written summary unreadable or invalid: not UTF-8,
+                            not JSON, too deeply nested, or not a JSON object.
 
         :raises ValueError:
             The `watchOpts` contain an option listed in
@@ -181,18 +186,32 @@ class BSODdet:
             f'`{outDir}`.'
         )
 
+        # Keep the run result when the summary is absent or unusable, so the
+        #   caller can still inspect the exit status and the run evidence dir.
+        summaryFile = outDir / 'evidence-summary.json'
+        summary = summaryErr = None
         try:
-            summary = json.loads(
-                (outDir / 'evidence-summary.json').read_text(encoding='utf-8')
-            )
+            summaryData = json.loads(summaryFile.read_text(encoding='utf-8'))
+            if not isinstance(summaryData, dict):
+                raise ValueError(
+                    f'Not a JSON object: `{type(summaryData).__name__}`.'
+                )
+            summary = summaryData
         except FileNotFoundError:
-            summary = None
+            pass
+        except (OSError, RecursionError, ValueError) as err:
+            summaryErr = err
+            logs.warning(
+                f'Unreadable or invalid evidence summary `{summaryFile}`: '
+                f'{err!r}.'
+            )
 
         return NamedDict(
             result=result,
             runID=runID,
             outDir=outDir,
             summary=summary,
+            summaryErr=summaryErr,
         )
 
 
