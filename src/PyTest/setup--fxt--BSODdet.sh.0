@@ -17,7 +17,9 @@
 #             -1:   Skip it (default).
 #              0:   Keep the existing installation (it has no dependencies to
 #                   re-install).
-#              1:   Force a clean install.
+#              1:   Force a clean install. The existing installation is
+#                   replaced only after the new one is checked, and is kept
+#                   (or renamed back) if the new one cannot be put in place.
 #
 # Env. Var.:
 #   IENG_PYTEST____FXT__BSODDET____DEF_FXT_CFG__ROOTPATH_BSODDET
@@ -65,25 +67,47 @@ for gitRepo in "${!instInfoArr[@]}"; do
     }
     mkdir -p -- "${instPath%/*}/"
     ((doInst)) && (
-        # Extract into a temp. dir., then rename it into place, so a failed
-        #   download or extraction never leaves a partial install behind, nor
-        #   removes the existing one.
+        # Extract into `new/` of a temp. dir., then rename it into place, so a
+        #   failed download or extraction never leaves a partial install
+        #   behind, nor removes the existing one.
+        # Mode `1` renames the existing install to `old/` of the temp. dir.
+        #   only after the new one is checked, and removes it only after the
+        #   new one is in place. If the new one is not in place on exit (a
+        #   failed rename, or a signal the shell can trap, e.g. `SIGINT` or
+        #   `SIGTERM`), the EXIT trap renames the existing install back (a
+        #   symbolic link, which may dangle there, included), and keeps the
+        #   temp. dir. if it cannot.
         typeset tmpDir=
-        trap 'rm -rf -- "${tmpDir}"' EXIT
+        trap '
+            if [ -n "${tmpDir}" ]; then
+                {
+                    { [ ! -e "${tmpDir}/old" ] && [ ! -L "${tmpDir}/old" ]; } ||
+                    [ -e "${instPath}" ] ||
+                    mv -T -- "${tmpDir}/old" "${instPath}"
+                } && rm -rf -- "${tmpDir}"
+            fi
+        ' EXIT
         tmpDir="$(mktemp -d -- "${instPath}.tmp.XXXXXX")"
+        # The `new/` becomes the install dir.: keep the `700` mode it had when
+        #   the `mktemp -d` dir. itself was renamed into place.
+        mkdir -m 700 -- "${tmpDir}/new"
         {
             curl -fsSL "${srcURL}" |
-            tar -xzf - --strip-components=3 -C "${tmpDir}/" \
+            tar -xzf - --strip-components=3 -C "${tmpDir}/new/" \
                 --exclude="${subTree}/src/scripts/crash-injector" \
                 "${subTree}"
         }
-        [ ! -e "${tmpDir}/src/scripts/crash-injector" ]
+        [ ! -e "${tmpDir}/new/src/scripts/crash-injector" ]
         # Layout check: one test per line, so a failure stops the install.
-        [ -f "${tmpDir}/${watchScr}" ]
-        [ -x "${tmpDir}/${watchScr}" ]
-        # No trailing `/`: `instPath` itself is removed, not resolved.
-        ((doClean)) && rm -rf -- "${instPath:?}"
-        mv -T -- "${tmpDir}" "${instPath}"
+        [ -f "${tmpDir}/new/${watchScr}" ]
+        [ -x "${tmpDir}/new/${watchScr}" ]
+        # No trailing `/`: `instPath` itself is renamed, not resolved. Unlike a
+        #   removal, a rename cannot stop part way through the existing tree.
+        ((doClean)) && mv -T -- "${instPath}" "${tmpDir}/old"
+        mv -T -- "${tmpDir}/new" "${instPath}"
+        # The new install is in place: remove the existing one with the temp.
+        #   dir. If that fails, the new install stays and the setup fails.
+        rm -rf -- "${tmpDir}"
     true )
 done
 

@@ -202,7 +202,8 @@ The VM-template contracts are in [`test--contract/test_YAML_confTemplate.py`](te
 `conf/VM/` and use real Jinja rendering and YAML parsing, rather than mocking those collaborators as isolated unit tests do.
 
 The `fxtBSODdet` layout contracts are in [`test--contract/test_BSODdet_layout.py`](test--contract/test_BSODdet_layout.py). They run the BSOD Detector
-installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils.
+installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils. The `mv`
+and `rm` stand-ins fail or interrupt selected calls to check that the existing install is kept.
 
 Use `pytest--contract.ini` to select them explicitly.
 ```bash
