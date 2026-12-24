@@ -154,9 +154,10 @@ The fixture restores nothing and retains each run directory. The watcher and its
 the memory-dump and evidence PVCs, runs and deletes a temporary probe Pod, and leaves its read-only crash settings validator and `crash-control.json` in the
 guest `C:\Windows\Temp`; it installs nothing on the guest and changes no guest setting. After a capture decision, the watcher captures a screenshot, the
 domain XML, host signals and a KubeVirt memory dump to the memory-dump PVC, downloaded through a VirtualMachineExport that it deletes afterwards. It then
-stops the VM and copies guest files through a `virtctl guestfs` Pod. It never restarts the VM, so a VM it stopped is left Stopped. It exits without stopping
-the VM when the screenshot, host signal or dump monitor capture fails, the crash evidence is ambiguous, or the armed deadline passes. Watch only disposable
-VMs in an authorized, disposable CUT.
+waits, within `--quiesce-wait` (default: 900 seconds), for a fresh quiet window of the guest disk writes, stops the VM and copies guest files through a
+`virtctl guestfs` Pod. Without that window, it records a `dump-completion` stage error, which fails the summary, and still stops the VM. It never restarts
+the VM, so a VM it stopped is left Stopped. It exits without stopping the VM when the dump monitor baseline, screenshot or host signal capture fails, the
+crash evidence is ambiguous, or the armed deadline passes. Watch only disposable VMs in an authorized, disposable CUT.
 
 
 ## Best Practices
