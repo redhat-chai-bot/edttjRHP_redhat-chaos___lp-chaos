@@ -71,9 +71,10 @@ sequenceDiagram
     checks the extraction in a temporary directory before renaming it into place: it must hold an executable `src/scripts/host/bsod-watcher.sh` and no
     `src/scripts/crash-injector/` (excluded should an older tree have one), so a failed setup leaves no partial installation. It keeps an existing directory,
     or, with mode `1`, renames it aside only after the new one is checked and removes it only after the new one is in place. If the new one cannot be put in
-    place, or the setup gets a signal the shell can trap (e.g. `SIGINT` or `SIGTERM`), it renames the existing directory back. Otherwise (e.g. if even
-    that rename fails, or on `SIGKILL`), the existing directory stays as `old` in the `<install path>.tmp.*` directory. If the removal of the replaced
-    directory fails, the new one stays in place and the setup fails. It installs no dependencies.
+    place, or the setup gets a signal the shell can trap (e.g. `SIGINT` or `SIGTERM`), it keeps the existing directory, renaming it back if it was renamed
+    aside. Should that rename back fail, or the setup be killed (`SIGKILL`) while the existing directory is aside, it stays as `old` in the
+    `<install path>.tmp.*` directory. If the removal of the replaced directory fails, the new one stays in place and the setup fails. It installs no
+    dependencies.
   - The watcher and its preflight run on the test runner host. Among others, they need `oc`, `virtctl` (with `memory-dump`, `vmexport`, `vnc`, `stop` and
     `guestfs`), `jq`, `python3`, `setsid`, `timeout`, `stat`, `findmnt`, `numfmt`, `realpath`, `sha256sum` and `sync`. `setup.sh` does not check or install
     them.
