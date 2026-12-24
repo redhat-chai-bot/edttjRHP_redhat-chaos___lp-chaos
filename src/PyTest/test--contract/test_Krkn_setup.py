@@ -114,3 +114,39 @@ def test_SetupFxtKrkn_PercentEncodesHashOnlyInArchiveURL(
     ]))
     for instPath in vars(setupRun.instPaths).values():
         assert (instPath / 'marker').is_file()
+
+
+@pytest.mark.parametrize(('mode', 'replaced', 'pipFromKept'), [
+    pytest.param('-1', False, False, id='skip'),
+    pytest.param('0', False, True, id='keepWithDependencies'),
+    pytest.param('1', True, False, id='cleanInstall'),
+])
+def test_SetupFxtKrkn_ReusesExistingTreesWhateverTheirSource(
+    setupRun: SimpleNamespace,
+    mode: str,
+    replaced: bool,
+    pipFromKept: bool,
+) -> None:
+    instPaths = vars(setupRun.instPaths).values()
+    for instPath in instPaths:
+        instPath.mkdir(parents=True)
+        (instPath / 'existing').write_bytes(INERT_CONTENT)
+        (instPath / 'requirements.txt').write_bytes(INERT_CONTENT)
+    # The configured sources differ from the unknown ones of the existing trees.
+    trustedNS = 'https://example.invalid/trusted'
+    proc = setupRun.Run(mode, **{
+        f'{ENV_PFX}__SETUP__GIT_URL_NS__KRKN': trustedNS,
+        f'{ENV_PFX}__SETUP__GIT_URL_NS__KRKNHUB': trustedNS,
+    })
+    assert (proc.returncode == 0), proc.stderr
+    assert (setupRun.LogLines(setupRun.logs.curl) == (sorted([
+        f'-fsSL {trustedNS}/krkn-hub/archive/main.tar.gz',
+        f'-fsSL {trustedNS}/krkn/archive/main.tar.gz',
+    ]) if replaced else []))
+    # Mode `0` installs the dependencies of the kept, not the configured, tree.
+    assert (setupRun.LogLines(setupRun.logs.pip) == (sorted(
+        f'install -U -r {instPath}/requirements.txt' for instPath in instPaths
+    ) if (replaced or pipFromKept) else []))
+    for instPath in instPaths:
+        assert ((instPath / 'existing').exists() != replaced)
+        assert ((instPath / 'marker').exists() == replaced)

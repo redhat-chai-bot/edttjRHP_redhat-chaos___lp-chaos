@@ -1,19 +1,34 @@
 #!/bin/bash
 # Install Krkn and KrknHub for the `fxtKrkn` Fixture.
 #
-# Download the public default branch archive (no authentication) and extract
-#   them into the Fixture install paths.
+# Download the source archive of each tree (default: the public `main` branch
+#   archive, no authentication), extract it into its Fixture install path,
+#   then install its `requirements.txt`, if any, with `pip`.
 # Relative paths are resolved from this script directory.
+#
+# Each tree is handled on its own. Modes `-1` and `0` reuse an existing
+#   install dir. whatever source it was installed from (it is neither
+#   recorded nor checked). See `docs/guide--Krkn.md` (Prerequisites) to
+#   restore the trusted sources of both trees.
 #
 # Arg.:
 #   mode    Policy if existing installation exist.
 #           Supported values:
 #             -1:   Skip it (default).
 #              0:   Keep the existing installation and re-install its
-#                   dependencies.
-#              1:   Force a clean install.
+#                   dependencies (`requirements.txt` of the kept tree).
+#              1:   Force a clean install: remove the existing installation,
+#                   then install it and its dependencies again.
 #
 # Env. Var.:
+#   IENG_PYTEST____FXT__KRKN__SETUP__GIT_URL_NS__KRKN
+#   IENG_PYTEST____FXT__KRKN__SETUP__GIT_URL_NS__KRKNHUB
+#       Krkn / KrknHub source: GitHub URL of the repository owner (default:
+#       `https://github.com/krkn-chaos`).
+#   IENG_PYTEST____FXT__KRKN__SETUP__GIT_REF__KRKN
+#   IENG_PYTEST____FXT__KRKN__SETUP__GIT_REF__KRKNHUB
+#       Krkn / KrknHub source: branch, tag or full 40 char. commit SHA
+#       (default: `main`).
 #   IENG_PYTEST____FXT__KRKN____DEF_FXT_CFG__ROOTPATH_KRKN
 #       Krkn install path (default: `vendor/krkn`).
 #   IENG_PYTEST____FXT__KRKN____DEF_FXT_CFG__ROOTPATH_KRKNHUB
