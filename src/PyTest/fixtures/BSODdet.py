@@ -192,18 +192,21 @@ class BSODdet:
         summary = summaryErr = None
         try:
             summaryData = json.loads(summaryFile.read_text(encoding='utf-8'))
-            if not isinstance(summaryData, dict):
-                raise ValueError(
-                    f'Not a JSON object: `{type(summaryData).__name__}`.'
-                )
-            summary = summaryData
         except FileNotFoundError:
             pass
         except (OSError, RecursionError, ValueError) as err:
             summaryErr = err
+        else:
+            if isinstance(summaryData, dict):
+                summary = summaryData
+            else:
+                summaryErr = ValueError(
+                    f'Not a JSON object: `{type(summaryData).__name__}`.'
+                )
+        if summaryErr is not None:
             logs.warning(
                 f'Unreadable or invalid evidence summary `{summaryFile}`: '
-                f'{err!r}.'
+                f'{summaryErr!r}.'
             )
 
         return NamedDict(
