@@ -210,6 +210,10 @@ fixture and `Watch()` with real `NamedDict` merges, `CmdExec` and summary parsin
 looks it up) with an inert stand-in that writes fabricated evidence under `tmp_path`. The process start functions of `subprocess` and `os` fail the test,
 and no watcher, network, CUT or VM is used.
 
+The `fxtBSODdet` runner contracts are in [`test--contract/test_BSODdet_runner.py`](test--contract/test_BSODdet_runner.py). They run the opt-in
+`WatchByRunner()` the same way, on a synthetic install whose runner holds an inert excerpt of the passive runner (never run), check its refusals, and drive
+the gate of the live runner test with stand-ins. Their installed-runner check runs only when a detector is installed at the default install path.
+
 The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
 synthetic archive served by an inert local `curl` stand-in, with inert `pip` and `envsubst` stand-ins and no network, and need `bash`, GNU `tar`, `gzip`
 and GNU coreutils. They check the archive URL and the reuse of existing trees, and run no Krkn code.
@@ -240,6 +244,9 @@ Markers in the `ts--ODF/`:
 Markers in `ts--bsod/`:
   - `bsod` / `diskstressbsod`: The [DiskSpd BSOD stress example](test--suites/ts--bsod/test_diskstressbsod.py) drives a Windows guest VM through DiskSpd I/O
     stress and a reboot cycle, alongside a concurrent Ceph `rbd bench` workload, to check for guest crashes (BSOD).
+  - `bsod__runner`: The [opt-in runner watch](test--suites/ts--bsod/test_BSODdetRunner.py) watches one authorized disposable VM passively through the BSOD
+    Detector pipeline runner, which also changes the VM crash policy. It runs only when `-m bsod__runner` is the whole mark expression, the VM is named
+    twice and the evidence directory is given; see [the guide](docs/guide--BSODdet.md#opt-in-runner-watch).
 
 Inspect live-suite selection without executing fixture setup:
 ```bash
@@ -250,6 +257,7 @@ python -m pytest -c pytest.ini test--suites/ -m krkn --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf --collect-only
 python -m pytest -c pytest.ini test--suites/ -m odf__mds --collect-only
 python -m pytest -c pytest.ini test--suites/ -m bsod --collect-only
+python -m pytest -c pytest.ini test--suites/ -m bsod__runner --collect-only
 ```
 
 Only remove `--collect-only` on an authorized, disposable CUT after reviewing the selected tests' creation, disruption, guest-access, and cleanup requirements.

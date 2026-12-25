@@ -3,7 +3,8 @@
 Use `fxtBSODdet` to detect a suspected Windows Blue Screen of Death (BSOD) on a VM of the Cluster Under Test (CUT) and collect its evidence through the BSOD
 Detector watcher (`src/scripts/host/bsod-watcher.sh`). The fixture is diagnostic only: it does not inject crashes, the detector tree it uses ships no crash
 injector, and its guest bridge (`src/scripts/host/bridge--host-guest.py`) has no dedicated crash command. The fixture does not provision or prepare the VM,
-nor undo the changes made by the watcher.
+nor undo the changes made by the watcher or the runner. `Watch()` runs the watcher directly; only the separate, opt-in
+[`WatchByRunner()`](#opt-in-runner-watch) runs the installed passive pipeline runner, for one explicitly authorized disposable VM.
 
 
 ## Detector Layout and Pipeline
@@ -12,20 +13,20 @@ The fixture follows the `apps/bsod-detector` layout of the BSOD Detector in
 [RedHatQE/OpenShift-LP-QE--Tools pull request #24](https://github.com/RedHatQE/OpenShift-LP-QE--Tools/pull/24) (reference material, not yet on `main`).
 Paths are relative to `fxtInf.rootPath.bsodDet`:
 
-| Path                                                | Role                                                                             | Fixture use      |
-|-----------------------------------------------------|----------------------------------------------------------------------------------|------------------|
-| `src/scripts/bsod-pipeline/bsod-runner.sh`          | Entry point: preflight, a libvirt domain patch, the watcher, final checks.       | Not run          |
-| `src/scripts/host/bsod-watcher.sh`                  | Preflight (without `--metadata`), arm, watch, then capture, VM stop, extraction. | Run by `Watch()` |
-| `src/scripts/host/preflight-rhov.sh`                | Fail-closed preflight; writes `recovery-metadata.json`.                          | Via the watcher  |
-| `src/scripts/host/extract--guest-os--crash-info.sh` | Offline extraction from the stopped guest disk.                                  | Via the watcher  |
-| `src/scripts/host/bridge--host-guest.py`            | Only guest path of preflight and watcher (`ping`, `exec`, `put`, `psfile`).      | Via both         |
-| `src/scripts/host/reliability.py`                   | Disk mapping; crash decision; artifact checks; `evidence-summary.json`.          | Via both         |
-| `src/scripts/host/collect-host-signals.sh`          | Host-side KVM and Hyper-V crash correlation signals.                             | Via the watcher  |
+| Path                                                | Role                                                                             | Fixture use       |
+|-----------------------------------------------------|----------------------------------------------------------------------------------|-------------------|
+| `src/scripts/bsod-pipeline/bsod-runner.sh`          | Entry point: preflight, a libvirt domain patch, the watcher, final checks.       | `WatchByRunner()` |
+| `src/scripts/host/bsod-watcher.sh`                  | Preflight (without `--metadata`), arm, watch, then capture, VM stop, extraction. | Run by `Watch()`  |
+| `src/scripts/host/preflight-rhov.sh`                | Fail-closed preflight; writes `recovery-metadata.json`.                          | Watcher or runner |
+| `src/scripts/host/extract--guest-os--crash-info.sh` | Offline extraction from the stopped guest disk.                                  | Via the watcher   |
+| `src/scripts/host/bridge--host-guest.py`            | Only guest path of preflight and watcher (`ping`, `exec`, `put`, `psfile`).      | Via both          |
+| `src/scripts/host/reliability.py`                   | Disk mapping; crash decision; artifact checks; `evidence-summary.json`.          | Via both          |
+| `src/scripts/host/collect-host-signals.sh`          | Host-side KVM and Hyper-V crash correlation signals.                             | Via the watcher   |
 
 The pipeline runner is the detector's documented entry point, but besides the preflight and the watcher it tries (best effort, non-fatal) to hot-add a
 `pvpanic-pci` device and to redefine the VM libvirt domain with `on_crash=preserve` inside the virt-launcher Pod. That domain change is neither detection nor
-evidence collection, so the fixture runs the watcher directly, without `--metadata`, which the detector supports as a fresh run: the watcher runs the
-preflight itself in the new run directory `<artRoot>/<runID>`. A fixture run therefore has none of the runner's settings defaults (see
+evidence collection, so `Watch()` runs the watcher directly, without `--metadata`, which the detector supports as a fresh run: the watcher runs the
+preflight itself in the new run directory `<artRoot>/<runID>`. A `Watch()` run therefore has none of the runner's settings defaults (see
 [Configuration](#configuration)), pre-crash copies (`pre-bsod-domain.xml`, `vmi-spec.json`) or final Stopped check, and the guest gets no `pvpanic-pci`
 device from it, so a KubeVirt `Panicked` event depends on the VM's own definition. Without that event, after `--miss` missed guest agent pings, the watcher
 decides to capture when the VMI is Running or Scheduled, its launcher Pod exists and the domain state is crashed, paused, pmsuspended or running; otherwise
@@ -67,8 +68,9 @@ The offline tests never reach the watcher. The unit tests (`test--unit/fixtures/
 evidence contract tests (`test--contract/test_BSODdet_evidence.py`) run the fixture, `Watch()`, the `NamedDict` merges, `CmdExec` and the summary parsing,
 and replace only the process boundary: `subprocess.run`, as `CmdExec` looks it up, is an inert stand-in that records the watcher command and environment,
 then writes fabricated evidence, if any, into `<artRoot>/<runID>` under `tmp_path` or raises a start error. The install path holds no watcher, and the
-process start functions of `subprocess` and `os` fail the test. No network, CUT or VM is used. See the
-[Offline Contract Tests](../README.md#offline-contract-tests).
+process start functions of `subprocess` and `os` fail the test. No network, CUT or VM is used. The runner contract tests
+(`test--contract/test_BSODdet_runner.py`) do the same for [`WatchByRunner()`](#opt-in-runner-watch), with an inert runner excerpt that is never run, and
+drive the gate of its live test with stand-ins. See the [Offline Contract Tests](../README.md#offline-contract-tests).
 
 ```mermaid
 sequenceDiagram
@@ -203,8 +205,59 @@ the VM, so a VM it stopped is left Stopped. It exits without stopping the VM whe
 crash evidence is ambiguous, or the armed deadline passes. Watch only disposable VMs in an authorized, disposable CUT.
 
 
+## Opt-in Runner Watch
+
+`WatchByRunner(vmName, **fxtCfgArgs)` is a separate, opt-in path, distinct from `Watch()` (the watcher, run directly) and from the offline tests (synthetic
+evidence, no process). It runs the installed passive pipeline runner, `bsod-runner.sh --mode watch`, and blocks until it exits. It starts nothing, and raises
+`RunnerWatchRefused`, unless:
+  - `IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET` is exactly `<ns>/<vmName>` of the call: the operator's opt-in for that one disposable VM. No VM is
+    discovered or selected for you.
+  - The `ns` and `vmName` are Kubernetes DNS labels, `watchOpts` is empty (the runner takes no watcher option), and `bsodDetEnv` sets only the runner's
+    optional settings: `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__GUEST_FS__CTR_IMG`, `BSOD_EVIDENCE_VOLUME_KIND`, `BSOD_DET__EVIDENCE__STORAGE_ID`,
+    `BSOD_DET__MEMORY__DUMP_PVC`, `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__READY__TIMEOUT` and `BSOD_DET__PREFLIGHT__TIMEOUT`.
+  - The `artRoot` is not a symbolic link, as the runner requires, and its resolved path is an existing, listable directory. The default `artRoot` is
+    resolved at import (see [Configuration](#configuration)), so a symbolic link there is not seen: pass the evidence directory per call, as the live test
+    below does.
+  - `src/scripts/bsod-pipeline/bsod-runner.sh` under `fxtInf.rootPath.bsodDet` is an executable file with the passive-only usage, the run directory and the
+    settings of the runner of Tools pull request #24 (commit `fbb53b7`, see `_BD__RUNNER_CONTRACT`). An older runner with a crash injection mode is refused.
+    There is no fallback to the watcher.
+
+The runner gets the inherited environment without any `BSOD_*` variable (which could change its preflight or helpers) or bash startup setting, then
+`bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT` (`3600` when unset or empty), `BSOD_DET__EVIDENCE__DIR` (the resolved
+`artRoot`) and `KUBECONFIG` (`kCfg`). Nothing skips or relaxes a runner or preflight check: the preflight and watcher settings that only the inherited
+environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`, `BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults. The runner needs the watcher
+prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the install path.
+
+The observation is passive and bounded: the runner injects nothing and watches for a crash that happens on its own for `BSOD_DET__ARMED__TIMEOUT` seconds.
+It bounds its preflight (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds) and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds),
+and after a crash the watcher bounds its steps except the memory dump download. `WatchByRunner()` sets no time limit of its own.
+
+Besides the side effects of the watcher and its preflight above, the runner changes the VM crash policy: inside the virt-launcher Pod, best effort and
+non-fatal, it hot-adds a `pvpanic-pci` device and redefines the libvirt domain with `on_crash=preserve`. It also copies, best effort,
+`pre-bsod-domain.xml` and `vmi-spec.json` to the run directory and, after a verified capture, checks that the VM is left Stopped. Exit status `0` means a
+verified capture of this run; without a crash before the deadline, it exits `1` and the VM is not stopped.
+
+`WatchByRunner()` returns the keys of `Watch()`. Its `runID` (`YYYYMMDDTHHmmssZ-watch-<pid>-<n>`) names the one new runner run directory in `artRoot`;
+`runID`, `outDir`, `summary` and `summaryErr` are `None` without a single new one (e.g. another run in `artRoot`), so run one watch at a time.
+
+The explicitly selected live test `test--suites/ts--bsod/test_BSODdetRunner.py` (marker `bsod__runner`) calls it. Its autouse gate, which runs before the
+fixture is set up, skips it unless `-m bsod__runner` is the whole mark expression, and fails it unless `IENG_PYTEST____TS__BSOD____RUNNER_TARGET` names the
+target as `<namespace>/<vm>` or `BSOD_DET__EVIDENCE__MOUNT` is not an absolute path. Name the same VM in the opt-in, and the persistent evidence directory
+(not a symbolic link), which the test passes per call, unresolved, as `artRoot`:
+```bash
+IENG_PYTEST____TS__BSOD____RUNNER_TARGET='<namespace>/<vm>' \
+IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET='<namespace>/<vm>' \
+BSOD_DET__EVIDENCE__MOUNT='<persistent evidence directory>' \
+    python -m pytest -c pytest.ini test--suites/ -m bsod__runner
+```
+The live test sets no `bsodDetEnv`, so the runner observes for the default 3600 seconds with its own setting defaults; call `WatchByRunner()` from your own
+test to set them. It passes when the runner reached this run's verdict (the summary of its run directory) and its exit status agrees with `summary.ok`. Run
+it only on an authorized, disposable CUT, against a disposable Windows VM prepared as in [Prerequisites](#prerequisites).
+
+
 ## Best Practices
 
   - The framework [Best Practices](../README.md#best-practices) apply.
   - Review the detector side effects before watching a VM.
-  - Keep crash injection and VM domain changes out of this fixture: it is diagnostic only, so it runs the watcher, not the pipeline runner.
+  - Keep crash injection out of this fixture: it is diagnostic only. `Watch()` runs the watcher, not the pipeline runner; only the opt-in
+    `WatchByRunner()` changes the VM crash policy, through the runner's domain patch.
