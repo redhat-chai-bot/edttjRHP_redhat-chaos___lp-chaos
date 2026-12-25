@@ -171,8 +171,8 @@ the `FooBar` signature unchanged.
 
 ## Test Locations
 
-Use `test--unit/` for isolated Python-module tests, `test--contract/` for offline contracts of real templates and setup scripts, and `test--suites/` for
-live CUT scenarios.
+Use `test--unit/` for isolated Python-module tests, `test--contract/` for offline contracts of real templates, setup scripts and fixture evidence handling,
+and `test--suites/` for live CUT scenarios.
 
 Tests MUST be invoked via `python -m pytest ...`. Direct invocation via `pytest ...` MUST NOT be used. See
 [LibInVenv module documentation](libs/Utils/LibInVenv.py) for details.
@@ -204,6 +204,11 @@ The VM-template contracts are in [`test--contract/test_YAML_confTemplate.py`](te
 The `fxtBSODdet` layout contracts are in [`test--contract/test_BSODdet_layout.py`](test--contract/test_BSODdet_layout.py). They run the BSOD Detector
 installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils. The `mv`
 and `rm` stand-ins fail or interrupt selected calls to check that the existing install is kept.
+
+The `fxtBSODdet` evidence contracts are in [`test--contract/test_BSODdet_evidence.py`](test--contract/test_BSODdet_evidence.py). They run the real
+fixture and `Watch()` with real `NamedDict` merges, `CmdExec` and summary parsing, and replace only the process boundary (`subprocess.run`, as `CmdExec`
+looks it up) with an inert stand-in that writes fabricated evidence under `tmp_path`. The process start functions of `subprocess` and `os` fail the test,
+and no watcher, network, CUT or VM is used.
 
 The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
 synthetic archive served by an inert local `curl` stand-in, with inert `pip` and `envsubst` stand-ins and no network, and need `bash`, GNU `tar`, `gzip`
