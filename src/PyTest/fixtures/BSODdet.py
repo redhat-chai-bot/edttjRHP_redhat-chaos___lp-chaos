@@ -3,8 +3,11 @@ BSOD Detector (BSODdet) Fixture for Windows guest crash detection.
 
 Detect a suspected Windows Blue Screen of Death (BSOD) on a VM of the Cluster
 Under Test (CUT) and collect its evidence through the BSOD Detector watcher
-(`src/scripts/host/bsod-watcher.sh`). The Fixture never runs the detector's
-pipeline runner (`src/scripts/bsod-pipeline/bsod-runner.sh`).
+(`src/scripts/host/bsod-watcher.sh`). `Watch` runs the watcher directly and
+never the detector's pipeline runner
+(`src/scripts/bsod-pipeline/bsod-runner.sh`); only the opt-in `WatchByRunner`
+runs the installed passive runner, for one explicitly authorized disposable
+VM.
 
 Dependencies:
   - Stand-alone packages:
@@ -17,6 +20,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -52,10 +56,85 @@ _BD__VALID__WATCH_OPTS = (
     '--intentional',
 )
 # The detection and evidence entry point, rel. to `fxtInf.rootPath.bsodDet`.
-#   The pipeline runner is not used: it also patches the VM libvirt domain.
+#   `Watch` does not use the pipeline runner: it also patches the VM libvirt
+#   domain.
 _BD__WATCH_SCR = 'src/scripts/host/bsod-watcher.sh'
 # The watcher has no armed observation deadline default of its own.
 _BD__DEF__ARMED_TIMEOUT = '3600'
+# The passive pipeline runner of `WatchByRunner`, rel. to
+#   `fxtInf.rootPath.bsodDet`, and its only arguments.
+_BD__RUNNER_SCR = 'src/scripts/bsod-pipeline/bsod-runner.sh'
+_BD__RUNNER_ARGS = ('--mode', 'watch')
+# The operator's opt-in for `WatchByRunner`: exactly `<ns>/<vmName>`.
+_BD__RUNNER_OPT_IN_ENV = 'IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET'
+# The runner settings `bsodDetEnv` may set: its documented optional ones.
+_BD__RUNNER_ENV_OPTS = (
+    'BSOD_DET__ARMED__TIMEOUT', 'BSOD_DET__GUEST_FS__CTR_IMG',
+    'BSOD_EVIDENCE_VOLUME_KIND', 'BSOD_DET__EVIDENCE__STORAGE_ID',
+    'BSOD_DET__MEMORY__DUMP_PVC', 'BSOD_DET__SNAPSHOT__CLASS',
+    'BSOD_DET__READY__TIMEOUT', 'BSOD_DET__PREFLIGHT__TIMEOUT',
+)
+# Inherited variables withheld from the runner: detector settings (which
+#   could change its preflight or helpers) and bash startup settings.
+_BD__RUNNER_ENV_DROP_PFX = ('BSOD_', 'BASH_FUNC_')
+_BD__RUNNER_ENV_DROP = ('BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS')
+# Texts of the installed runner `WatchByRunner` relies on, as in
+#   RedHatQE/OpenShift-LP-QE--Tools pull request #24 (commit `fbb53b7`): its
+#   passive-only usage, the run dir. it creates and every setting passed.
+_BD__RUNNER_CONTRACT = (
+    '    bsod-runner.sh [--mode watch]\n',
+    'Nothing is injected',
+    'runId="$(date -u +%Y%m%dT%H%M%SZ)-watch-$$-${RANDOM}"',
+    'outDir="${evidenceRoot}/${runId}"',
+    *(f'"${{{name}:-' for name in (
+        'BSOD_DET__NAMESPACE', 'BSOD_DET__VM__NAME', 'BSOD_DET__EVIDENCE__DIR',
+        *_BD__RUNNER_ENV_OPTS,
+    )),
+)
+_BD__RUNNER_RUN_ID_RE = re.compile(r'[0-9]{8}T[0-9]{6}Z-watch-[0-9]+-[0-9]+')
+# The runner requires Kubernetes DNS labels for the target.
+_BD__DNS_LABEL_RE = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
+
+
+class RunnerWatchRefused(Exception):
+    '''`WatchByRunner` started nothing: a check failed.'''
+
+
+def _ReadSummary(outDir: Path) -> tuple[dict | None, Exception | None]:
+    '''
+    Parse the evidence summary of a run.
+
+    :param outDir:
+        The run evidence dir., holding `evidence-summary.json`.
+
+    :return:
+        `(summary, summaryErr)`: the parsed JSON object and `None`, `None`
+        twice when the file is absent, or `None` and the exception (an
+        `OSError`, a `RecursionError` or a `ValueError`, also logged) when it
+        is unreadable or invalid: not UTF-8, not JSON, too deeply nested, or
+        not a JSON object.
+    '''
+    summaryFile = outDir / 'evidence-summary.json'
+    summary = summaryErr = None
+    try:
+        summaryData = json.loads(summaryFile.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        pass
+    except (OSError, RecursionError, ValueError) as err:
+        summaryErr = err
+    else:
+        if isinstance(summaryData, dict):
+            summary = summaryData
+        else:
+            summaryErr = ValueError(
+                f'Not a JSON object: `{type(summaryData).__name__}`.'
+            )
+    if summaryErr is not None:
+        logs.warning(
+            f'Unreadable or invalid evidence summary `{summaryFile}`: '
+            f'{summaryErr!r}.'
+        )
+    return (summary, summaryErr)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -188,26 +267,164 @@ class BSODdet:
 
         # Keep the run result when the summary is absent or unusable, so the
         #   caller can still inspect the exit status and the run evidence dir.
-        summaryFile = outDir / 'evidence-summary.json'
-        summary = summaryErr = None
-        try:
-            summaryData = json.loads(summaryFile.read_text(encoding='utf-8'))
-        except FileNotFoundError:
-            pass
-        except (OSError, RecursionError, ValueError) as err:
-            summaryErr = err
-        else:
-            if isinstance(summaryData, dict):
-                summary = summaryData
-            else:
-                summaryErr = ValueError(
-                    f'Not a JSON object: `{type(summaryData).__name__}`.'
-                )
-        if summaryErr is not None:
-            logs.warning(
-                f'Unreadable or invalid evidence summary `{summaryFile}`: '
-                f'{summaryErr!r}.'
+        (summary, summaryErr) = _ReadSummary(outDir)
+
+        return NamedDict(
+            result=result,
+            runID=runID,
+            outDir=outDir,
+            summary=summary,
+            summaryErr=summaryErr,
+        )
+
+    def WatchByRunner(self, vmName: str, **fxtCfgArgs: Any) -> NamedDict:
+        '''
+        Watch an authorized disposable VM through the installed passive
+        pipeline runner (opt-in only).
+
+        Unlike `Watch`, run the BSOD Detector pipeline runner
+        (`_BD__RUNNER_SCR`), and block until it exits:
+        ```bash
+        bsod-runner.sh --mode watch
+        ```
+        The runner runs its preflight, patches the VM libvirt domain (a best
+        effort `pvpanic-pci` hot-add and `on_crash=preserve`), runs the
+        watcher, and checks that a captured VM is left Stopped. It injects
+        nothing and observes for `BSOD_DET__ARMED__TIMEOUT` sec. (default
+        when unset or empty: `_BD__DEF__ARMED_TIMEOUT`).
+
+        Nothing is started, and `RunnerWatchRefused` is raised, unless:
+          - The `_BD__RUNNER_OPT_IN_ENV` Env. Var. is exactly `<ns>/<vmName>`.
+          - The `ns` and `vmName` are Kubernetes DNS labels.
+          - The `watchOpts` are empty (the runner takes no watcher option)
+            and the `bsodDetEnv` sets only `_BD__RUNNER_ENV_OPTS`.
+          - The `artRoot` is not a symbolic link (as the runner requires;
+            the default one is resolved at import), and its resolved path is
+            an existing, listable dir.
+          - The `_BD__RUNNER_SCR` is an executable file holding every text
+            of `_BD__RUNNER_CONTRACT`.
+        There is no fallback to `Watch`.
+
+        The runner gets the inherited environment without any `BSOD_*` and
+        bash startup Env. Var., then `bsodDetEnv`, `BSOD_DET__NAMESPACE`,
+        `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT`,
+        `BSOD_DET__EVIDENCE__DIR` (the resolved `artRoot`) and `KUBECONFIG`.
+
+        See `docs/guide--BSODdet.md` for prerequisites, side effects and
+        artifacts.
+
+        :param vmName:
+            Name of the VM to watch, in the Fixture `ns`.
+        :param fxtCfgArgs:
+            Fixture conf. overrides. See `FxtBSODdet()` for details.
+
+        :return:
+            A `NamedDict` with the keys of `Watch`, where `runID` is the one
+            new run dir. name (`YYYYMMDDTHHmmssZ-watch-<pid>-<n>`) in
+            `artRoot`. The `runID`, `outDir`, `summary` and `summaryErr` are
+            `None` when there is no such single dir. (e.g. another run in
+            `artRoot`).
+
+        :raises RunnerWatchRefused:
+            A check above failed.
+        '''
+        fxtCfg = self.iPars.fxtCfgObj | NamedDict(fxtCfgArgs)
+        detCfg = fxtCfg.fxtInf.bsodDetCfg
+        target = f'{fxtCfg.ns}/{vmName}'
+
+        if (os.environ.get(_BD__RUNNER_OPT_IN_ENV) != target):
+            raise RunnerWatchRefused(
+                f'`{_BD__RUNNER_OPT_IN_ENV}` must be exactly `{target}`: the '
+                'runner watch is opt-in for one authorized disposable VM.'
             )
+        for value in (fxtCfg.ns, vmName):
+            if not (
+                isinstance(value, str) and _BD__DNS_LABEL_RE.fullmatch(value)
+            ):
+                raise RunnerWatchRefused(
+                    f'Not a Kubernetes DNS label: `{value!r}`.'
+                )
+        if detCfg.watchOpts:
+            raise RunnerWatchRefused(
+                'The runner takes no watcher option: `watchOpts` must be '
+                'empty.'
+            )
+        bdEnv = sorted(set(detCfg.bsodDetEnv) - set(_BD__RUNNER_ENV_OPTS))
+        if bdEnv:
+            raise RunnerWatchRefused(
+                f"The runner does not take: {', '.join(bdEnv)}."
+            )
+        artRootCfg = Path(detCfg.artRoot)
+        artRoot = artRootCfg.resolve()
+        if artRootCfg.is_symlink() or not artRoot.is_dir():
+            raise RunnerWatchRefused(
+                f'Not an existing, non-symlink artifact root dir.: '
+                f'`{artRootCfg}`.'
+            )
+        runnerScr = (
+            Path(fxtCfg.fxtInf.rootPath.bsodDet).resolve() / _BD__RUNNER_SCR
+        )
+        try:
+            runnerText = runnerScr.read_text(encoding='utf-8') if (
+                runnerScr.is_file() and os.access(runnerScr, os.X_OK)
+            ) else ''
+        except (OSError, ValueError):
+            runnerText = ''
+        if not all((text in runnerText) for text in _BD__RUNNER_CONTRACT):
+            raise RunnerWatchRefused(
+                f'No compatible executable passive runner at `{runnerScr}`.'
+            )
+
+        runnerEnv = {
+            name: value for (name, value) in os.environ.items()
+            if not (
+                name.startswith(_BD__RUNNER_ENV_DROP_PFX) or
+                (name in _BD__RUNNER_ENV_DROP)
+            )
+        }
+        runnerEnv.update(detCfg.bsodDetEnv)
+        runnerEnv.update({
+            'BSOD_DET__NAMESPACE': fxtCfg.ns,
+            'BSOD_DET__VM__NAME': vmName,
+            'BSOD_DET__ARMED__TIMEOUT': (
+                detCfg.bsodDetEnv.get('BSOD_DET__ARMED__TIMEOUT') or
+                _BD__DEF__ARMED_TIMEOUT
+            ),
+            'BSOD_DET__EVIDENCE__DIR': str(artRoot),
+            'KUBECONFIG': str(fxtCfg.kCfg),
+        })
+        try:
+            prevEntries = {entry.name for entry in artRoot.iterdir()}
+        except OSError as err:
+            raise RunnerWatchRefused(
+                f'Unreadable artifact root `{artRoot}`: {err!r}.'
+            ) from err
+        result = CmdExec().Run(
+            [str(runnerScr), *_BD__RUNNER_ARGS],
+            warnOnFail=False,
+            spPars={'env': runnerEnv},
+        )
+        logs.info(
+            f'The BSOD Detector runner exited ({result.exitStat}), see '
+            f'`{artRoot}`.'
+        )
+
+        # This run's dir. is the one new run dir. in `artRoot`.
+        try:
+            runIDs = [
+                entry.name for entry in artRoot.iterdir()
+                if (entry.name not in prevEntries) and
+                _BD__RUNNER_RUN_ID_RE.fullmatch(entry.name) and
+                entry.is_dir() and not entry.is_symlink()
+            ]
+        except OSError as err:
+            logs.warning(f'Unreadable artifact root `{artRoot}`: {err!r}.')
+            runIDs = []
+        runID = runIDs[0] if (len(runIDs) == 1) else None
+        outDir = None if (runID is None) else (artRoot / runID)
+        (summary, summaryErr) = (
+            (None, None) if (outDir is None) else _ReadSummary(outDir)
+        )
 
         return NamedDict(
             result=result,
@@ -265,12 +482,15 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
                     Additional watcher option strings, e.g.
                     `['--interval', '10']` (default: `[]`). Options set by the
                     fixture, `--metadata` and `--intentional` are rejected.
+                    `WatchByRunner` requires it empty.
                   - bsodDetEnv:
                     Additional Env. Var. (string values) for the watcher, e.g.
                     `BSOD_DET__SNAPSHOT__CLASS` (default: `{}`). Applied over
                     the inherited environment; then an unset or empty
                     `BSOD_DET__ARMED__TIMEOUT` is set to
-                    `_BD__DEF__ARMED_TIMEOUT`.
+                    `_BD__DEF__ARMED_TIMEOUT`. `WatchByRunner` takes only
+                    `_BD__RUNNER_ENV_OPTS`, over the inherited environment
+                    without any `BSOD_*` Env. Var.
                 NOTE:
                   - A rel. path as value of the above Env. Var. will be
                     resolved against CWD during construction of
@@ -281,9 +501,11 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
           - testPars:
             Parameters to be passed to test (default: `NamedDict()`).
 
-    Call `bsodDet.Watch(vmName)` to watch a prepared VM. The fixture restores
-    nothing: the watcher and its preflight change the CUT and the VM, and the
-    evidence is retained.
+    Call `bsodDet.Watch(vmName)` to watch a prepared VM, or, opted in for that
+    one VM, `bsodDet.WatchByRunner(vmName)` to watch it through the passive
+    pipeline runner. The fixture restores nothing: the watcher, the runner
+    and their preflight change the CUT and the VM, and the evidence is
+    retained.
 
     :yield:
         A `FxtObjBSODdet` where:

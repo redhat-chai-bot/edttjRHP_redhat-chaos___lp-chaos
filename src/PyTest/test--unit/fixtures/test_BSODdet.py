@@ -17,6 +17,10 @@ import fixtures.BSODdet as MUT
 SOURCE_DEFAULT_CONFIG = MUT._DEF__FXT_CFG
 runID = '20261201T020304Z--01234567'
 watchScr = '/synthetic/bsodDet/src/scripts/host/bsod-watcher.sh'
+runnerScr = '/synthetic/bsodDet/src/scripts/bsod-pipeline/bsod-runner.sh'
+runnerRunID = '20261201T020304Z-watch-4242-17'
+# Every text the Fixture requires of the installed runner, and nothing else.
+runnerText = '\n'.join(MUT._BD__RUNNER_CONTRACT)
 
 
 class PathMocks:
@@ -581,3 +585,429 @@ def test_FxtBSODdet_UsesDefaultsWithoutParametrization(
     boundary.defaults.__or__.assert_called_once_with(SimpleNamespace())
     assert (context.bsodDet.iPars.fxtCfgObj is final)
     generator.close()
+
+
+
+def Entry(name: str, isDir: bool = True, isLink: bool = False) -> mock.Mock:
+    '''A dir. entry of the artifact root, as `Path.iterdir()` yields.'''
+    entry = mock.Mock(name=f'Entry({name})')
+    entry.name = name
+    entry.is_dir.return_value = isDir
+    entry.is_symlink.return_value = isLink
+    return entry
+
+
+@pytest.fixture(name='runnerContext')
+def RunnerContext(
+    watchContext: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    context = watchContext
+    boundary = context.boundary
+    paths = boundary.paths
+    boundary.environ.update({
+        MUT._BD__RUNNER_OPT_IN_ENV: 'synthetic-ns/vm-one',
+        'BSOD_DET__VALIDATE__CRASH_SETTINGS': '/inherited/validator.ps1',
+        'BSOD_DET__ARMED__TIMEOUT': '1',
+        'BASH_ENV': '/inherited/startup.sh',
+        'ENV': '/inherited/startup.sh',
+        'SHELLOPTS': 'xtrace',
+        'BASHOPTS': 'extglob',
+        'BASH_FUNC_timeout%%': '() { :; }',
+    })
+    access = mock.Mock(return_value=True)
+    monkeypatch.setattr(MUT, 'os', SimpleNamespace(
+        environ=boundary.environ, access=access, X_OK=mock.sentinel.X_OK,
+    ))
+    readSummary = mock.Mock(return_value=(boundary.summary, None))
+    monkeypatch.setattr(MUT, '_ReadSummary', readSummary)
+    runner = paths.Make(runnerScr)
+    runner.is_file.return_value = True
+    runner.read_text.side_effect = None
+    runner.read_text.return_value = runnerText
+    paths.Make('/synthetic/evidence-raw').is_symlink.return_value = False
+    artRoot = paths.Make('/synthetic/evidence')
+    artRoot.is_dir.return_value = True
+    earlier = Entry('20261130T000000Z-watch-7-1')
+    artRoot.iterdir.side_effect = [
+        [earlier],
+        [earlier, Entry(runnerRunID), Entry('notes.txt', isDir=False)],
+    ]
+    return SimpleNamespace(
+        **vars(context), access=access, readSummary=readSummary,
+        runner=runner, artRoot=artRoot,
+    )
+
+
+def ExpectedRunnerEnv(**settings: str) -> dict[str, str]:
+    return {
+        'PATH': '/synthetic/bin',
+        'HOME': '/synthetic/home',
+        MUT._BD__RUNNER_OPT_IN_ENV: 'synthetic-ns/vm-one',
+        'BSOD_DET__NAMESPACE': 'synthetic-ns',
+        'BSOD_DET__VM__NAME': 'vm-one',
+        'BSOD_DET__ARMED__TIMEOUT': '3600',
+        'BSOD_DET__EVIDENCE__DIR': '/synthetic/evidence',
+        'KUBECONFIG': '/synthetic/kubeconfig',
+        **settings,
+    }
+
+
+def test__BD__RUNNER_SCR_NamesPassiveRunnerBelowInstallRoot() -> None:
+    assert (MUT._BD__RUNNER_SCR == 'src/scripts/bsod-pipeline/bsod-runner.sh')
+
+
+def test__BD__RUNNER_ARGS_SelectsOnlyTheWatchMode() -> None:
+    assert (MUT._BD__RUNNER_ARGS == ('--mode', 'watch'))
+
+
+def test__BD__RUNNER_OPT_IN_ENV_NamesTheDocumentedOptIn() -> None:
+    assert (MUT._BD__RUNNER_OPT_IN_ENV == (
+        'IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET'
+    ))
+
+
+def test__BD__RUNNER_ENV_DROP_PFX_WithholdsDetectorAndShellFunctions() -> None:
+    assert (MUT._BD__RUNNER_ENV_DROP_PFX == ('BSOD_', 'BASH_FUNC_'))
+
+
+def test__BD__RUNNER_ENV_DROP_WithholdsBashStartupSettings() -> None:
+    assert (MUT._BD__RUNNER_ENV_DROP == (
+        'BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS',
+    ))
+
+
+def test__BD__RUNNER_ENV_OPTS_ListsOnlyTheRunnerOptionalSettings() -> None:
+    assert (MUT._BD__RUNNER_ENV_OPTS == (
+        'BSOD_DET__ARMED__TIMEOUT', 'BSOD_DET__GUEST_FS__CTR_IMG',
+        'BSOD_EVIDENCE_VOLUME_KIND', 'BSOD_DET__EVIDENCE__STORAGE_ID',
+        'BSOD_DET__MEMORY__DUMP_PVC', 'BSOD_DET__SNAPSHOT__CLASS',
+        'BSOD_DET__READY__TIMEOUT', 'BSOD_DET__PREFLIGHT__TIMEOUT',
+    ))
+
+
+def test__BD__RUNNER_CONTRACT_NamesPassiveUsageRunDirAndEverySetting() -> None:
+    assert (MUT._BD__RUNNER_CONTRACT[:4] == (
+        '    bsod-runner.sh [--mode watch]\n',
+        'Nothing is injected',
+        'runId="$(date -u +%Y%m%dT%H%M%SZ)-watch-$$-${RANDOM}"',
+        'outDir="${evidenceRoot}/${runId}"',
+    ))
+    assert (MUT._BD__RUNNER_CONTRACT[4:] == tuple(
+        f'"${{{name}:-' for name in (
+            'BSOD_DET__NAMESPACE', 'BSOD_DET__VM__NAME',
+            'BSOD_DET__EVIDENCE__DIR', *MUT._BD__RUNNER_ENV_OPTS,
+        )
+    ))
+
+
+def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    boundary = context.boundary
+    context.detCfg.bsodDetEnv = {
+        'BSOD_DET__SNAPSHOT__CLASS': 'synthetic-snapclass',
+    }
+
+    def Run(*args: object, **kwargs: object) -> SimpleNamespace:
+        # The artifact root is listed before and after the runner only.
+        assert (context.artRoot.iterdir.call_count == 1)
+        return boundary.cmdRes
+
+    boundary.commandRun.side_effect = Run
+    result = context.bsodDet.WatchByRunner('vm-one')
+    context.config.__or__.assert_called_once_with(SimpleNamespace(payload={}))
+    context.access.assert_called_once_with(
+        context.runner, mock.sentinel.X_OK,
+    )
+    context.runner.read_text.assert_called_once_with(encoding='utf-8')
+    boundary.commandFactory.assert_called_once_with()
+    boundary.commandRun.assert_called_once_with(
+        [runnerScr, '--mode', 'watch'],
+        warnOnFail=False,
+        spPars={'env': ExpectedRunnerEnv(
+            BSOD_DET__SNAPSHOT__CLASS='synthetic-snapclass',
+        )},
+    )
+    assert (context.artRoot.iterdir.call_count == 2)
+    boundary.logs.info.assert_called_once_with(
+        'The BSOD Detector runner exited (7), see `/synthetic/evidence`.'
+    )
+    outDir = context.artRoot / runnerRunID
+    context.readSummary.assert_called_once_with(outDir)
+    assert (boundary.namedDict.call_args_list[-1] == mock.call(
+        result=boundary.cmdRes,
+        runID=runnerRunID,
+        outDir=outDir,
+        summary=boundary.summary,
+        summaryErr=None,
+    ))
+    assert (result.runID == runnerRunID)
+    assert (result.outDir is outDir)
+    boundary.logs.warning.assert_not_called()
+    boundary.clock.now.assert_not_called()
+
+
+@pytest.mark.parametrize(('configured', 'expected'), [
+    pytest.param({}, '3600', id='unset'),
+    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, '3600', id='empty'),
+    pytest.param({'BSOD_DET__ARMED__TIMEOUT': '900'}, '900', id='configured'),
+])
+def test_WatchByRunner_DefaultsUnsetOrEmptyArmedTimeout(
+    runnerContext: SimpleNamespace,
+    configured: dict[str, str],
+    expected: str,
+) -> None:
+    context = runnerContext
+    environ = dict(context.boundary.environ)
+    context.detCfg.bsodDetEnv = dict(configured)
+    context.bsodDet.WatchByRunner('vm-one')
+    env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
+    # The inherited `BSOD_DET__ARMED__TIMEOUT` (`1`) never applies.
+    assert (env['BSOD_DET__ARMED__TIMEOUT'] == expected)
+    assert (context.boundary.environ == environ)
+    assert (context.detCfg.bsodDetEnv == configured)
+
+
+def AssertStartedNothing(context: SimpleNamespace) -> None:
+    context.boundary.commandFactory.assert_not_called()
+    context.artRoot.iterdir.assert_not_called()
+    context.readSummary.assert_not_called()
+    context.boundary.logs.info.assert_not_called()
+
+
+@pytest.mark.parametrize('optIn', [
+    pytest.param(None, id='unset'),
+    pytest.param('', id='empty'),
+    pytest.param('synthetic-ns/vm-two', id='otherVM'),
+    pytest.param('other-ns/vm-one', id='otherNamespace'),
+    pytest.param('synthetic-ns/vm-one ', id='trailingSpace'),
+    pytest.param('synthetic-ns', id='namespaceOnly'),
+    pytest.param('*', id='wildcard'),
+])
+def test_WatchByRunner_RefusesWithoutTheOptInForThisExactTarget(
+    runnerContext: SimpleNamespace,
+    optIn: str | None,
+) -> None:
+    context = runnerContext
+    context.boundary.environ.pop(MUT._BD__RUNNER_OPT_IN_ENV)
+    if (optIn is not None):
+        context.boundary.environ[MUT._BD__RUNNER_OPT_IN_ENV] = optIn
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        f'`{MUT._BD__RUNNER_OPT_IN_ENV}` must be exactly `synthetic-ns/vm-one`'
+        ': the runner watch is opt-in for one authorized disposable VM.'
+    ))
+    context.boundary.paths.factory.assert_not_called()
+    AssertStartedNothing(context)
+
+
+@pytest.mark.parametrize(('ns', 'vmName', 'bad'), [
+    pytest.param('synthetic-ns', 'VM-One', 'VM-One', id='upperCase'),
+    pytest.param('synthetic_ns', 'vm-one', 'synthetic_ns', id='underscore'),
+    pytest.param('synthetic-ns', 'vm-', 'vm-', id='trailingDash'),
+    pytest.param('a' * 64, 'vm-one', 'a' * 64, id='tooLong'),
+    pytest.param('synthetic-ns', 'vm-one\n', 'vm-one\n', id='newline'),
+    pytest.param('synthetic-ns', 7, 7, id='notString'),
+])
+def test_WatchByRunner_RefusesATargetThatIsNotTwoDnsLabels(
+    runnerContext: SimpleNamespace,
+    ns: str,
+    vmName: object,
+    bad: object,
+) -> None:
+    context = runnerContext
+    context.runConfig.ns = ns
+    # The opt-in names this target, so only the label check refuses it.
+    context.boundary.environ[MUT._BD__RUNNER_OPT_IN_ENV] = f'{ns}/{vmName}'
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner(vmName)
+    assert (str(raised.value) == f'Not a Kubernetes DNS label: `{bad!r}`.')
+    AssertStartedNothing(context)
+
+
+@pytest.mark.parametrize(('watchOpts', 'bsodDetEnv', 'message'), [
+    pytest.param(
+        ['--interval', '10'], {},
+        'The runner takes no watcher option: `watchOpts` must be empty.',
+        id='watchOpts',
+    ),
+    pytest.param(
+        [], {
+            'BSOD_DET__VALIDATE__CRASH_SETTINGS': '/other/validator.ps1',
+            'BSOD_DET__EVIDENCE__MIN_FREE_GIB': '0',
+            'BSOD_DET__SNAPSHOT__CLASS': 'synthetic-snapclass',
+        },
+        'The runner does not take: BSOD_DET__EVIDENCE__MIN_FREE_GIB, '
+        'BSOD_DET__VALIDATE__CRASH_SETTINGS.',
+        id='preflightSettings',
+    ),
+    pytest.param(
+        [], {'BSOD_DET__NAMESPACE': 'other-ns'},
+        'The runner does not take: BSOD_DET__NAMESPACE.',
+        id='managedSetting',
+    ),
+    pytest.param(
+        [], {'BSOD_DET__CONFIRM_TARGET': 'yes'},
+        'The runner does not take: BSOD_DET__CONFIRM_TARGET.',
+        id='unsupportedSetting',
+    ),
+    pytest.param(
+        [], {'PATH': '/other/bin'},
+        'The runner does not take: PATH.',
+        id='otherVariable',
+    ),
+])
+def test_WatchByRunner_RefusesWatchOptsAndUnsupportedSettings(
+    runnerContext: SimpleNamespace,
+    watchOpts: list[str],
+    bsodDetEnv: dict[str, str],
+    message: str,
+) -> None:
+    context = runnerContext
+    context.detCfg.watchOpts = watchOpts
+    context.detCfg.bsodDetEnv = bsodDetEnv
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == message)
+    context.boundary.paths.factory.assert_not_called()
+    AssertStartedNothing(context)
+
+
+@pytest.mark.parametrize(('isLink', 'isDir'), [
+    pytest.param(True, True, id='symlink'),
+    pytest.param(False, False, id='notDir'),
+])
+def test_WatchByRunner_RefusesAnArtRootThatIsNotAnExistingDir(
+    runnerContext: SimpleNamespace,
+    isLink: bool,
+    isDir: bool,
+) -> None:
+    context = runnerContext
+    paths = context.boundary.paths
+    paths.Make('/synthetic/evidence-raw').is_symlink.return_value = isLink
+    context.artRoot.is_dir.return_value = isDir
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        'Not an existing, non-symlink artifact root dir.: '
+        '`/synthetic/evidence-raw`.'
+    ))
+    context.runner.read_text.assert_not_called()
+    AssertStartedNothing(context)
+
+
+def test_WatchByRunner_RefusesAnArtRootItCannotList(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    err = PermissionError('synthetic listing failure')
+    context.artRoot.iterdir.side_effect = err
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        f'Unreadable artifact root `/synthetic/evidence`: {err!r}.'
+    ))
+    assert (raised.value.__cause__ is err)
+    context.boundary.commandFactory.assert_not_called()
+    context.readSummary.assert_not_called()
+    context.boundary.logs.info.assert_not_called()
+
+
+@pytest.mark.parametrize(('isFile', 'isExec', 'readErr', 'text', 'isRead'), [
+    pytest.param(False, True, None, runnerText, False, id='notFile'),
+    pytest.param(True, False, None, runnerText, False, id='notExecutable'),
+    pytest.param(
+        True, True, PermissionError('synthetic'), None, True, id='unreadable',
+    ),
+    pytest.param(
+        True, True, UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic'),
+        None, True, id='notUTF8',
+    ),
+    pytest.param(
+        True, True, None,
+        runnerText.replace('    bsod-runner.sh [--mode watch]\n', ''), True,
+        id='otherUsage',
+    ),
+    pytest.param(
+        True, True, None, runnerText.replace('Nothing is injected', ''), True,
+        id='notPassive',
+    ),
+    pytest.param(
+        True, True, None,
+        runnerText.replace('"${BSOD_DET__EVIDENCE__DIR:-', ''), True,
+        id='otherSettings',
+    ),
+])
+def test_WatchByRunner_RefusesAnIncompatibleOrUnusableRunner(
+    runnerContext: SimpleNamespace,
+    isFile: bool,
+    isExec: bool,
+    readErr: Exception | None,
+    text: str | None,
+    isRead: bool,
+) -> None:
+    context = runnerContext
+    context.runner.is_file.return_value = isFile
+    context.access.return_value = isExec
+    context.runner.read_text.side_effect = readErr
+    context.runner.read_text.return_value = text
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        f'No compatible executable passive runner at `{runnerScr}`.'
+    ))
+    assert (context.runner.read_text.called == isRead)
+    # Never a fallback to the watcher.
+    AssertStartedNothing(context)
+
+
+@pytest.mark.parametrize('after', [
+    pytest.param([], id='none'),
+    pytest.param(
+        [Entry(runnerRunID), Entry('20261201T020305Z-watch-4243-1')],
+        id='two',
+    ),
+    pytest.param([Entry('20261201T020304Z--01234567')], id='watcherRunID'),
+    pytest.param([Entry(runnerRunID, isDir=False)], id='notDir'),
+    pytest.param([Entry(runnerRunID, isLink=True)], id='symlink'),
+    pytest.param([Entry('20261130T000000Z-watch-7-1')], id='earlierOnly'),
+])
+def test_WatchByRunner_ReturnsNoRunDirWithoutOneNewRunDir(
+    runnerContext: SimpleNamespace,
+    after: list[mock.Mock],
+) -> None:
+    context = runnerContext
+    context.artRoot.iterdir.side_effect = [
+        [Entry('20261130T000000Z-watch-7-1')], after,
+    ]
+    result = context.bsodDet.WatchByRunner('vm-one')
+    context.boundary.commandRun.assert_called_once()
+    context.readSummary.assert_not_called()
+    assert (context.boundary.namedDict.call_args_list[-1] == mock.call(
+        result=context.boundary.cmdRes,
+        runID=None,
+        outDir=None,
+        summary=None,
+        summaryErr=None,
+    ))
+    assert (result.result is context.boundary.cmdRes)
+    context.boundary.logs.warning.assert_not_called()
+
+
+def test_WatchByRunner_KeepsTheRunWhenTheArtRootCannotBeListedAfterIt(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    err = PermissionError('synthetic listing failure')
+    context.artRoot.iterdir.side_effect = [[], err]
+    result = context.bsodDet.WatchByRunner('vm-one')
+    context.boundary.commandRun.assert_called_once()
+    context.readSummary.assert_not_called()
+    assert ((result.result, result.runID, result.outDir, result.summary) ==
+            (context.boundary.cmdRes, None, None, None))
+    context.boundary.logs.warning.assert_called_once_with(
+        f'Unreadable artifact root `/synthetic/evidence`: {err!r}.'
+    )

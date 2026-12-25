@@ -8,8 +8,8 @@ the process boundary is replaced: `subprocess.run`, as `libs.Utils.CmdExec`
 looks it up, is an inert stand-in that records the call and writes fabricated
 evidence, if any, where the watcher would write it. The detector install path
 holds no watcher, and the process start functions of `subprocess` and `os`
-(`GUARDED`) fail the test. No watcher, network, cluster or VM is used, and
-nothing is crashed.
+fail the test (`processGuard` of `conftest.py`). No watcher, network, cluster
+or VM is used, and nothing is crashed.
 '''
 from collections.abc import Callable
 import json
@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import subprocess
 from types import SimpleNamespace
-from typing import Any, NoReturn
+from typing import Any
 
 import pytest
 
@@ -50,13 +50,6 @@ WATCHER_STDOUT = 'synthetic watcher output\n'
 # Variables the Fixture sets for the watcher over the inherited environment.
 FXT_ENV = ('BSOD_DET__SNAPSHOT__CLASS', 'BSOD_DET__ARMED__TIMEOUT',
            'KUBECONFIG', 'BSOD_DET__NS')
-# The process start functions refused for the whole test, besides the
-#   stand-in. The other `os.exec*` and `os.spawn*` functions use these.
-GUARDED = (
-    (subprocess, 'Popen'), (os, 'system'), (os, 'posix_spawn'),
-    (os, 'posix_spawnp'), (os, 'fork'), (os, 'forkpty'), (os, 'execv'),
-    (os, 'execve'),
-)
 parametrizeFxt = pytest.mark.parametrize(
     'fxtBSODdet', [FXT_PARAM], ids=['synthetic'], indirect=True,
 )
@@ -160,18 +153,13 @@ class WatcherStandIn:
         )
 
 
-def RefuseProcess(*args: Any, **kwargs: Any) -> NoReturn:
-    '''Fail the test on a process start that bypasses the stand-in.'''
-    pytest.fail('A real process start was attempted.')
-
-
 @pytest.fixture(name='watcherStandIn')
-def WatcherStandInFxt(monkeypatch: pytest.MonkeyPatch) -> WatcherStandIn:
+def WatcherStandInFxt(
+    processGuard: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> WatcherStandIn:
     '''Replace the process boundary of `CmdExec`, and refuse other starts.'''
     standIn = WatcherStandIn()
-    for (module, name) in GUARDED:
-        if hasattr(module, name):
-            monkeypatch.setattr(module, name, RefuseProcess)
     monkeypatch.setattr(CmdExecModule, 'subprocess', SimpleNamespace(
         run=standIn, SubprocessError=subprocess.SubprocessError,
     ))
