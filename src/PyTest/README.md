@@ -26,6 +26,16 @@ Production Install:
 Development Install:
   - Developing this PyTest Test Suite Framework itself.
 
+`setup.sh` does not install the BSOD Detector of `fxtBSODdet`, and starting PyTest does not fetch or start it: loading the Fixtures, collecting tests and
+setting up `fxtBSODdet` run no detector code. Its installer, `setup--fxt--BSODdet.sh.0`, is disabled (`setup.sh` runs only the `setup--fxt--*.sh`
+installers). It targets the `apps/bsod-detector` sub-tree of the [RedHatQE/OpenShift-LP-QE--Tools](https://github.com/RedHatQE/OpenShift-LP-QE--Tools)
+`main` branch, which does not have it yet: [pull request #24](https://github.com/RedHatQE/OpenShift-LP-QE--Tools/pull/24), which adds it, is still open.
+Until the installer is enabled, place the contents of an `apps/bsod-detector` tree directly in `fxtInf.rootPath.bsodDet` yourself (its watcher is then at
+`src/scripts/host/bsod-watcher.sh` there). Only a test's call runs that installed detector: `Watch()` runs its watcher, and `WatchByRunner()` runs its
+passive pipeline runner only when its explicit opt-in, `IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET`, is exactly the `<ns>/<vmName>` of the call
+and its other checks pass, including a compatible installed runner. Use either only on a disposable VM of an authorized, disposable CUT; the fixture cannot
+check that. See the guide's [Prerequisites](docs/guide--BSODdet.md#prerequisites) and [Opt-in Runner Watch](docs/guide--BSODdet.md#opt-in-runner-watch).
+
 
 ## Configure and Write a Test
 
@@ -261,6 +271,14 @@ python -m pytest -c pytest.ini test--suites/ -m bsod__runner --collect-only
 ```
 
 Only remove `--collect-only` on an authorized, disposable CUT after reviewing the selected tests' creation, disruption, guest-access, and cleanup requirements.
+
+For `fxtBSODdet`, the collect-only commands above only list the selected tests, and the [offline contract tests](#offline-contract-tests) run the disabled
+installer on a synthetic archive and check the `WatchByRunner()` refusals, the gate of the `bsod__runner` live test and the handling of synthetic evidence,
+all with stand-ins (see the guide's [Offline Test Flow](docs/guide--BSODdet.md#offline-test-flow)): none of them runs a detector process or captures
+anything. A real capture through `Watch()` or `WatchByRunner()` has not been verified on a live VM yet. Both inject nothing, yet a started watch can change
+the CUT and the VM without any crash: the preflight runs first, and `WatchByRunner()` also changes the VM crash policy (see the guide's
+[Results, Side Effects and Artifacts](docs/guide--BSODdet.md#results-side-effects-and-artifacts)). They capture evidence only after a naturally occurring
+crash, or suspected crash, during the watch, e.g. under the test's own workload: nothing in the fixture causes one.
 
 
 #### Choose a Fixture
