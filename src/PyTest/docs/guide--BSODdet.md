@@ -31,6 +31,10 @@ device from it, so a KubeVirt `Panicked` event depends on the VM's own definitio
 decides to capture when the VMI is Running or Scheduled, its launcher Pod exists and the domain state is crashed, paused, pmsuspended or running; otherwise
 it exits early with a `detection` stage error.
 
+### Passive Watcher Flow
+
+A `Watch()` call on a prepared VM runs the watcher on the test runner host. The offline tests below never run this flow.
+
 ```mermaid
 sequenceDiagram
   participant Test as PyTest test
@@ -54,6 +58,38 @@ sequenceDiagram
     Watcher->>Watcher: record the detection stage error
   end
   Watcher-->>Watch: exit status and evidence-summary.json
+  Watch-->>Test: result, runID, outDir, summary and summaryErr
+```
+
+### Offline Test Flow
+
+The offline tests never reach the watcher. The unit tests (`test--unit/fixtures/test_BSODdet.py`) mock every collaborator of the fixture module. The
+evidence contract tests (`test--contract/test_BSODdet_evidence.py`) run the fixture, `Watch()`, the `NamedDict` merges, `CmdExec` and the summary parsing,
+and replace only the process boundary: `subprocess.run`, as `CmdExec` looks it up, is an inert stand-in that records the watcher command and environment,
+then writes fabricated evidence, if any, into `<artRoot>/<runID>` under `tmp_path` or raises a start error. The install path holds no watcher, and the
+process start functions of `subprocess` and `os` fail the test. No network, CUT or VM is used. See the
+[Offline Contract Tests](../README.md#offline-contract-tests).
+
+```mermaid
+sequenceDiagram
+  participant Test as Offline contract test
+  participant Fixture as fxtBSODdet
+  participant Watch as BSODdet.Watch
+  participant Exec as CmdExec.Run
+  participant StandIn as subprocess.run stand-in
+  Test->>Fixture: request the fixture (indirect parametrization)
+  Fixture-->>Test: yield the settings and a BSODdet
+  Test->>Watch: Watch(vmName, tmp_path overrides)
+  Watch->>Exec: the watcher command and environment
+  Exec->>StandIn: record the call, start no process
+  alt Fabricated run
+    StandIn->>StandIn: write fabricated evidence, if any, into artRoot/runID
+    StandIn-->>Exec: canned exit status and output
+  else Fabricated start error
+    StandIn-->>Exec: FileNotFoundError or PermissionError
+  end
+  Exec-->>Watch: CmdRes
+  Watch->>Watch: read and parse artRoot/runID/evidence-summary.json
   Watch-->>Test: result, runID, outDir, summary and summaryErr
 ```
 
