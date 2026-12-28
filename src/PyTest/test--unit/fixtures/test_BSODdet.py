@@ -130,6 +130,7 @@ def WatchContext(testBoundaries: SimpleNamespace) -> SimpleNamespace:
         artRoot='/synthetic/evidence-raw',
         watchOpts=[],
         bsodDetEnv={},
+        timeout=SimpleNamespace(armed='3600'),
     )
     runConfig = SimpleNamespace(
         kCfg='/synthetic/kubeconfig',
@@ -173,6 +174,14 @@ def test__DEF__FXT_CFG_DefaultsToNoExtraWatcherOptionsOrEnvironment() -> None:
     assert isinstance(detCfg.artRoot, Path)
     assert detCfg.artRoot.is_absolute()
     assert isinstance(SOURCE_DEFAULT_CONFIG.fxtInf.rootPath.bsodDet, Path)
+
+
+def test__DEF__FXT_CFG_DefaultsArmedTimeoutFallbackOutsideBsodDetEnv() -> None:
+    detCfg = SOURCE_DEFAULT_CONFIG.fxtInf.bsodDetCfg
+    assert (detCfg.timeout == {'armed': MUT._BD__DEF__ARMED_TIMEOUT})
+    assert (detCfg.timeout.armed == '3600')
+    # In `bsodDetEnv`, it would override an inherited value.
+    assert ('BSOD_DET__ARMED__TIMEOUT' not in detCfg.bsodDetEnv)
 
 
 @pytest.mark.parametrize(('environ', 'rawRoot'), [
@@ -311,8 +320,8 @@ def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
 
 
 @pytest.mark.parametrize(('inherited', 'configured', 'expected'), [
-    pytest.param({}, {}, '3600', id='unset'),
-    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, {}, '3600', id='empty'),
+    pytest.param({}, {}, '7200', id='unset'),
+    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, {}, '7200', id='empty'),
     pytest.param(
         {'BSOD_DET__ARMED__TIMEOUT': '1200'}, {}, '1200', id='inherited',
     ),
@@ -325,7 +334,7 @@ def test_Watch_AppendsWatchOptsAndKeepsFixtureKubeconfigLast(
     pytest.param(
         {'BSOD_DET__ARMED__TIMEOUT': '1200'},
         {'BSOD_DET__ARMED__TIMEOUT': ''},
-        '3600',
+        '7200',
         id='configuredEmpty',
     ),
 ])
@@ -340,11 +349,14 @@ def test_Watch_DefaultsUnsetOrEmptyArmedTimeout(
     boundary.environ.update(inherited)
     environ = dict(boundary.environ)
     context.detCfg.bsodDetEnv = dict(configured)
+    # Not the default, to show the fallback is read from `timeout.armed`.
+    context.detCfg.timeout = SimpleNamespace(armed='7200')
     context.bsodDet.Watch('vm-one')
     env = boundary.commandRun.call_args.kwargs['spPars']['env']
     assert (env['BSOD_DET__ARMED__TIMEOUT'] == expected)
     assert (boundary.environ == environ)
     assert (context.detCfg.bsodDetEnv == configured)
+    assert (context.detCfg.timeout == SimpleNamespace(armed='7200'))
 
 
 def test_Watch_ResolvesOverriddenArtRootForWatcherAndOutDir(
@@ -750,8 +762,8 @@ def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
 
 
 @pytest.mark.parametrize(('configured', 'expected'), [
-    pytest.param({}, '3600', id='unset'),
-    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, '3600', id='empty'),
+    pytest.param({}, '7200', id='unset'),
+    pytest.param({'BSOD_DET__ARMED__TIMEOUT': ''}, '7200', id='empty'),
     pytest.param({'BSOD_DET__ARMED__TIMEOUT': '900'}, '900', id='configured'),
 ])
 def test_WatchByRunner_DefaultsUnsetOrEmptyArmedTimeout(
@@ -762,12 +774,15 @@ def test_WatchByRunner_DefaultsUnsetOrEmptyArmedTimeout(
     context = runnerContext
     environ = dict(context.boundary.environ)
     context.detCfg.bsodDetEnv = dict(configured)
+    # Not the default, to show the fallback is read from `timeout.armed`.
+    context.detCfg.timeout = SimpleNamespace(armed='7200')
     context.bsodDet.WatchByRunner('vm-one')
     env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
     # The inherited `BSOD_DET__ARMED__TIMEOUT` (`1`) never applies.
     assert (env['BSOD_DET__ARMED__TIMEOUT'] == expected)
     assert (context.boundary.environ == environ)
     assert (context.detCfg.bsodDetEnv == configured)
+    assert (context.detCfg.timeout == SimpleNamespace(armed='7200'))
 
 
 def AssertStartedNothing(context: SimpleNamespace) -> None:

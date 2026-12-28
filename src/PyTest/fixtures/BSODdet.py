@@ -32,6 +32,8 @@ from libs.Utils.CmdExec import CmdExec
 
 
 logs = logging.getLogger()
+# The watcher has no armed observation deadline default of its own.
+_BD__DEF__ARMED_TIMEOUT = '3600'
 _DEF__FXT_CFG = LPQE__DEF__FXT_CFG | NamedDict(
     fxtInf=NamedDict(
         rootPath=NamedDict(
@@ -47,6 +49,12 @@ _DEF__FXT_CFG = LPQE__DEF__FXT_CFG | NamedDict(
             )).resolve(),
             watchOpts=[],
             bsodDetEnv={},
+            timeout=NamedDict(
+                # The `BSOD_DET__ARMED__TIMEOUT` (sec.) fallback, applied only
+                #   when it is unset or empty once `bsodDetEnv` is applied: in
+                #   `bsodDetEnv`, it would override an inherited value.
+                armed=_BD__DEF__ARMED_TIMEOUT,
+            ),
         ),
     ),
     testPars=NamedDict(),
@@ -59,8 +67,6 @@ _BD__VALID__WATCH_OPTS = (
 #   `Watch` does not use the pipeline runner: it also patches the VM libvirt
 #   domain.
 _BD__WATCH_SCR = 'src/scripts/host/bsod-watcher.sh'
-# The watcher has no armed observation deadline default of its own.
-_BD__DEF__ARMED_TIMEOUT = '3600'
 # The passive pipeline runner of `WatchByRunner`, rel. to
 #   `fxtInf.rootPath.bsodDet`, and its only arguments.
 _BD__RUNNER_SCR = 'src/scripts/bsod-pipeline/bsod-runner.sh'
@@ -185,8 +191,8 @@ class BSODdet:
         Without `--metadata`, the watcher runs its own preflight
         (`preflight-rhov.sh`) first. It exits after a crash it decided to
         capture has been handled, or after its armed observation phase
-        (`BSOD_DET__ARMED__TIMEOUT`, default when unset or empty:
-        `_BD__DEF__ARMED_TIMEOUT` sec.) ends without a capture decision, or
+        (`BSOD_DET__ARMED__TIMEOUT` sec., default when unset or empty:
+        `bsodDetCfg.timeout.armed`) ends without a capture decision, or
         earlier on a failed check or ambiguous crash evidence.
 
         See `docs/guide--BSODdet.md` for prerequisites, side effects and
@@ -238,7 +244,7 @@ class BSODdet:
         outDir = artRoot / runID
         watchEnv = {**os.environ, **detCfg.bsodDetEnv}
         watchEnv['BSOD_DET__ARMED__TIMEOUT'] = (
-            watchEnv.get('BSOD_DET__ARMED__TIMEOUT') or _BD__DEF__ARMED_TIMEOUT
+            watchEnv.get('BSOD_DET__ARMED__TIMEOUT') or detCfg.timeout.armed
         )
         result = CmdExec().Run(
             [
@@ -291,7 +297,7 @@ class BSODdet:
         effort `pvpanic-pci` hot-add and `on_crash=preserve`), runs the
         watcher, and checks that a captured VM is left Stopped. It injects
         nothing and observes for `BSOD_DET__ARMED__TIMEOUT` sec. (default
-        when unset or empty: `_BD__DEF__ARMED_TIMEOUT`).
+        when unset or empty: `bsodDetCfg.timeout.armed`).
 
         Nothing is started, and `RunnerWatchRefused` is raised, unless:
           - The `_BD__RUNNER_OPT_IN_ENV` Env. Var. is exactly `<ns>/<vmName>`.
@@ -388,7 +394,7 @@ class BSODdet:
             'BSOD_DET__VM__NAME': vmName,
             'BSOD_DET__ARMED__TIMEOUT': (
                 detCfg.bsodDetEnv.get('BSOD_DET__ARMED__TIMEOUT') or
-                _BD__DEF__ARMED_TIMEOUT
+                detCfg.timeout.armed
             ),
             'BSOD_DET__EVIDENCE__DIR': str(artRoot),
             'KUBECONFIG': str(fxtCfg.kCfg),
@@ -487,10 +493,17 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
                     Additional Env. Var. (string values) for the watcher, e.g.
                     `BSOD_DET__SNAPSHOT__CLASS` (default: `{}`). Applied over
                     the inherited environment; then an unset or empty
-                    `BSOD_DET__ARMED__TIMEOUT` is set to
-                    `_BD__DEF__ARMED_TIMEOUT`. `WatchByRunner` takes only
-                    `_BD__RUNNER_ENV_OPTS`, over the inherited environment
-                    without any `BSOD_*` Env. Var.
+                    `BSOD_DET__ARMED__TIMEOUT` is set to `timeout.armed`.
+                    `WatchByRunner` takes only `_BD__RUNNER_ENV_OPTS`, over
+                    the inherited environment without any `BSOD_*` Env. Var.
+                  - timeout:
+                    Detector time settings:
+                      - armed:
+                        The `BSOD_DET__ARMED__TIMEOUT` fallback (sec., a
+                        non-empty `str`) for the armed observation phase of
+                        the watcher, which has no default of its own (default:
+                        `_BD__DEF__ARMED_TIMEOUT`). It is not a process time
+                        limit: `Watch` and `WatchByRunner` set none.
                 NOTE:
                   - A rel. path as value of the above Env. Var. will be
                     resolved against CWD during construction of

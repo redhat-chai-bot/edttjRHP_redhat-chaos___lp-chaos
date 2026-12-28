@@ -165,9 +165,9 @@ acceptance test. See the complete [Fixture Configuration and Parametrization, an
     followed by `fxtInf.bsodDetCfg.watchOpts`, in the inherited environment updated by `fxtInf.bsodDetCfg.bsodDetEnv`, then by the deadline default below,
     `KUBECONFIG` and `BSOD_DET__NS`. Call overrides apply to that call only, and matching lists append. Without `--metadata`, the watcher runs its own
     preflight first. The `artRoot` is resolved before it is passed as both `--out` and `--evidence-mount`.
-  - The watcher has no armed deadline default of its own, so the fixture sets `BSOD_DET__ARMED__TIMEOUT` to `3600` when it is unset or empty after
-    `bsodDetEnv` is applied. The watcher reads `BSOD_DET__TIMEOUT__ARMED` before `BSOD_DET__ARMED__TIMEOUT`, so a non-empty inherited or configured
-    `BSOD_DET__TIMEOUT__ARMED` takes precedence.
+  - The watcher has no armed deadline default of its own, so the fixture sets `BSOD_DET__ARMED__TIMEOUT` to `fxtInf.bsodDetCfg.timeout.armed` (default:
+    `3600`) when it is unset or empty after `bsodDetEnv` is applied. The watcher reads `BSOD_DET__TIMEOUT__ARMED` before `BSOD_DET__ARMED__TIMEOUT`, so a
+    non-empty inherited or configured `BSOD_DET__TIMEOUT__ARMED` takes precedence.
   - Supply the detector settings as string values through `bsodDetEnv`, e.g. `BSOD_DET__SNAPSHOT__CLASS`, `BSOD_DET__GUEST_FS__CTR_IMG` (digest-pinned),
     `BSOD_DET__MEMORY__DUMP_PVC`, `BSOD_DET__EVIDENCE__STORAGE_ID`, `BSOD_DET__EVIDENCE__VOLUME_KIND` and `BSOD_DET__ARMED__TIMEOUT`, or through `watchOpts`,
     e.g. `--snap-class`, `--interval`, `--miss` and `--ready-file`. The detector refuses the deprecated `BSOD_DET__RECOVERY__IMAGE` unless it names the same
@@ -223,10 +223,11 @@ evidence, no process). It runs the installed passive pipeline runner, `bsod-runn
     There is no fallback to the watcher.
 
 The runner gets the inherited environment without any `BSOD_*` variable (which could change its preflight or helpers) or bash startup setting, then
-`bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT` (`3600` when unset or empty), `BSOD_DET__EVIDENCE__DIR` (the resolved
-`artRoot`) and `KUBECONFIG` (`kCfg`). Nothing skips or relaxes a runner or preflight check: the preflight and watcher settings that only the inherited
-environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`, `BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults. The runner needs the watcher
-prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the install path.
+`bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT` (`fxtInf.bsodDetCfg.timeout.armed`, default: `3600`, when
+`bsodDetEnv` leaves it unset or empty), `BSOD_DET__EVIDENCE__DIR` (the resolved `artRoot`) and `KUBECONFIG` (`kCfg`). Nothing skips or relaxes a runner
+or preflight check: the preflight and watcher settings that only the inherited environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`,
+`BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults. The runner needs the watcher prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the
+install path.
 
 The observation is passive and bounded: the runner injects nothing and watches for a crash that happens on its own for `BSOD_DET__ARMED__TIMEOUT` seconds.
 It bounds its preflight (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds) and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds),
