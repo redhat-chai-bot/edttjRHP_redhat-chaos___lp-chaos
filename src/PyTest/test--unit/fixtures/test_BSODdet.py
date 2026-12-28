@@ -1,3 +1,4 @@
+import copy
 import dataclasses
 from datetime import timezone
 import importlib
@@ -687,8 +688,8 @@ def ExpectedRunnerEnv(**settings: str) -> dict[str, str]:
         'BSOD_DET__VM__NAME': 'vm-one',
         'BSOD_DET__ARMED__TIMEOUT': '3600',
         'BSOD_DET__EVIDENCE__DIR': '/synthetic/evidence',
-        # The pinned context and cluster first, then the user's kubeconfig.
-        'KUBECONFIG': f'{pinPath}:/synthetic/kubeconfig',
+        # Only the per-run kubeconfig: no fallback to `kCfg`.
+        'KUBECONFIG': pinPath,
         **settings,
     }
 
@@ -1123,6 +1124,46 @@ def test__BD__RUNNER_READY_FILE_NamesTheRunnerReadyFile() -> None:
     assert (MUT._BD__RUNNER_READY_FILE == 'watcher-ready')
 
 
+def test__BD__KUBE_CONTEXT_KEYS_ListsTheSupportedContextSettings() -> None:
+    assert (MUT._BD__KUBE_CONTEXT_KEYS == (
+        'cluster', 'user', 'namespace', 'extensions',
+    ))
+
+
+def test__BD__KUBE_CLUSTER_KEYS_ListsTheSupportedClusterSettings() -> None:
+    assert (MUT._BD__KUBE_CLUSTER_KEYS == (
+        'server', 'tls-server-name', 'insecure-skip-tls-verify',
+        'certificate-authority', 'certificate-authority-data', 'proxy-url',
+        'disable-compression', 'extensions',
+    ))
+
+
+def test__BD__KUBE_CLUSTER_PATH_KEYS_ListsTheClusterFileSettings() -> None:
+    assert (MUT._BD__KUBE_CLUSTER_PATH_KEYS == ('certificate-authority',))
+
+
+def test__BD__KUBE_USER_KEYS_ListsTheSupportedUserSettings() -> None:
+    # Not `auth-provider`: it writes refreshed tokens to its own file.
+    assert (MUT._BD__KUBE_USER_KEYS == (
+        'client-certificate', 'client-certificate-data', 'client-key',
+        'client-key-data', 'token', 'tokenFile', 'as', 'as-uid', 'as-groups',
+        'as-user-extra', 'username', 'password', 'exec', 'extensions',
+    ))
+
+
+def test__BD__KUBE_USER_PATH_KEYS_ListsTheUserFileSettings() -> None:
+    assert (MUT._BD__KUBE_USER_PATH_KEYS == (
+        'client-certificate', 'client-key', 'tokenFile',
+    ))
+
+
+def test__BD__KUBE_EXEC_KEYS_ListsTheSupportedExecSettings() -> None:
+    assert (MUT._BD__KUBE_EXEC_KEYS == (
+        'command', 'args', 'env', 'apiVersion', 'installHint',
+        'provideClusterInfo', 'interactiveMode',
+    ))
+
+
 def test__BD__RUNNER_SUMMARY_MODE_NamesThePassiveWatcherMode() -> None:
     assert (MUT._BD__RUNNER_SUMMARY_MODE == 'natural-rhov')
 
@@ -1200,7 +1241,7 @@ def test_WatchByRunner_ChecksAndPassesTheSameKubeconfig(
     assert (context.pinKubeCfg.call_args.args[:2] ==
             (mock.sentinel.kCfg, approvedServer))
     env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
-    assert (env['KUBECONFIG'] == f'{pinPath}:{mock.sentinel.kCfg}')
+    assert (env['KUBECONFIG'] == pinPath)
 
 
 @pytest.mark.parametrize('afterRun', [
@@ -1635,8 +1676,9 @@ def test_WatchByRunner_RefusesWhatItCannotPin(
         context.bsodDet.WatchByRunner('vm-one')
     assert (str(raised.value) == (
         'Cannot bind the runner to the approved cluster: the current context '
-        'of the kubeconfig `/synthetic/kubeconfig` changed or cannot be '
-        'pinned.'
+        'of the kubeconfig `/synthetic/kubeconfig` changed, has no single '
+        'user, or uses a setting the per-run kubeconfig does not support '
+        '(e.g. `auth-provider`).'
     ))
     context.boundary.commandFactory.assert_not_called()
     AssertPinRemoved(context)
@@ -1691,8 +1733,9 @@ def test_WatchByRunner_FailsARunWhosePinChangedDuringIt(
     context.runnerOutcome.assert_not_called()
     assert ((result.runID, result.outcome) == (runnerRunID, 'failure'))
     context.boundary.logs.warning.assert_called_once_with(
-        'The private kubeconfig that bound the runner to the approved '
-        'cluster changed during the run: its outcome is not verified.'
+        'The per-run kubeconfig that bound the runner to the approved '
+        'cluster changed or became unavailable during the run: its outcome '
+        'is not verified.'
     )
     AssertPinRemoved(context)
 
@@ -1752,13 +1795,27 @@ def test__FileDigest_ReturnsNoneForAnUnreadableFile(
     digestContext.sha256.assert_not_called()
 
 
-CURRENT_CLUSTER = (
-    'synthetic-ctx',
-    {'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
-     'namespace': 'synthetic-ns'},
-    'synthetic-cluster',
-    {'server': approvedServer, 'certificate-authority-data': 'Q0E='},
-)
+def PinSource(
+    context: object = None,
+    cluster: object = None,
+    user: object = None,
+    **changes: object,
+) -> dict:
+    '''A parsed synthetic kubeconfig (fake token only) with `changes`.'''
+    return {
+        'current-context': 'synthetic-ctx',
+        'contexts': [{'name': 'synthetic-ctx', 'context': {
+            'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
+            'namespace': 'synthetic-ns',
+        } if (context is None) else context}],
+        'clusters': [{'name': 'synthetic-cluster', 'cluster': {
+            'server': approvedServer, 'certificate-authority-data': 'Q0E=',
+        } if (cluster is None) else cluster}],
+        'users': [{'name': 'synthetic-user', 'user': (
+            {'token': 'synthetic-token'} if (user is None) else user
+        )}],
+        **changes,
+    }
 
 
 @pytest.fixture(name='pinContext')
@@ -1766,59 +1823,104 @@ def PinContext(
     digestContext: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
 ) -> SimpleNamespace:
-    readCurrentCluster = mock.Mock(return_value=CURRENT_CLUSTER)
-    monkeypatch.setattr(MUT, '_ReadCurrentCluster', readCurrentCluster)
+    readKubeCfg = mock.Mock(return_value=PinSource())
+    monkeypatch.setattr(MUT, '_ReadKubeCfg', readKubeCfg)
     safeDump = mock.Mock(return_value='canned-pin-text')
     monkeypatch.setattr(MUT, 'yaml', SimpleNamespace(
         safe_dump=safeDump, YAMLError=SyntheticYAMLError,
     ))
-    monkeypatch.setattr(MUT, 'os', SimpleNamespace(path=os.path))
+    monkeypatch.setattr(MUT, 'os', SimpleNamespace(path=os.path, sep='/'))
     pinFile = digestContext.boundary.paths.Make(pinPath)
     return SimpleNamespace(
-        **vars(digestContext), readCurrentCluster=readCurrentCluster,
-        safeDump=safeDump, pinFile=pinFile,
+        **vars(digestContext), readKubeCfg=readKubeCfg, safeDump=safeDump,
+        pinFile=pinFile,
     )
 
 
-def PinnedConfig(cluster: dict) -> dict:
-    '''The kubeconfig `_PinKubeCfg` writes for `CURRENT_CLUSTER`.'''
+def PinMapping(source: dict) -> dict:
+    '''The per-run kubeconfig `_PinKubeCfg` writes for a `PinSource`.'''
     return {
         'apiVersion': 'v1',
         'kind': 'Config',
         'current-context': 'synthetic-ctx',
-        'contexts': [{'name': 'synthetic-ctx', 'context': CURRENT_CLUSTER[1]}],
-        'clusters': [{'name': 'synthetic-cluster', 'cluster': cluster}],
+        'contexts': [source['contexts'][0]],
+        'clusters': [source['clusters'][0]],
+        'users': [source['users'][0]],
     }
 
 
-@pytest.mark.parametrize(('caFile', 'pinnedCaFile'), [
-    pytest.param(None, None, id='noFile'),
-    pytest.param('', '', id='empty'),
-    pytest.param('/etc/pki/ca.crt', '/etc/pki/ca.crt', id='absolute'),
-    pytest.param('ca.crt', '/synthetic/ca.crt', id='relative'),
-    pytest.param('../pki/./ca.crt', '/pki/ca.crt', id='relativeUp'),
-    pytest.param(7, 7, id='notString'),
+@pytest.mark.parametrize(('stanza', 'key', 'value', 'expected'), [
+    pytest.param(None, None, None, None, id='noPath'),
+    pytest.param(
+        'cluster', 'certificate-authority', 'ca.crt', '/synthetic/ca.crt',
+        id='caRelative',
+    ),
+    pytest.param(
+        'cluster', 'certificate-authority', '../pki/./ca.crt', '/pki/ca.crt',
+        id='caRelativeUp',
+    ),
+    pytest.param(
+        'cluster', 'certificate-authority', '/etc/pki/ca.crt',
+        '/etc/pki/ca.crt', id='caAbsolute',
+    ),
+    pytest.param('cluster', 'certificate-authority', '', '', id='caEmpty'),
+    pytest.param('cluster', 'certificate-authority', 7, 7, id='caNotString'),
+    pytest.param(
+        'user', 'client-certificate', 'certs/client.crt',
+        '/synthetic/certs/client.crt', id='clientCertRelative',
+    ),
+    pytest.param(
+        'user', 'client-key', 'client.key', '/synthetic/client.key',
+        id='clientKeyRelative',
+    ),
+    pytest.param(
+        'user', 'tokenFile', 'token', '/synthetic/token',
+        id='tokenFileRelative',
+    ),
+    pytest.param(
+        'exec', 'command', './bin/get-token', '/synthetic/bin/get-token',
+        id='execRelativePath',
+    ),
+    # A command without a path separator is looked up in `PATH`.
+    pytest.param('exec', 'command', 'get-token', 'get-token', id='execInPath'),
+    pytest.param(
+        'exec', 'command', '/usr/bin/get-token', '/usr/bin/get-token',
+        id='execAbsolute',
+    ),
 ])
-def test__PinKubeCfg_WritesOnlyTheCurrentContextAndCluster(
+def test__PinKubeCfg_WritesOnlyTheCurrentContextClusterAndUser(
     pinContext: SimpleNamespace,
-    caFile: object,
-    pinnedCaFile: object,
+    stanza: str | None,
+    key: str | None,
+    value: object,
+    expected: object,
 ) -> None:
     context = pinContext
-    cluster = dict(CURRENT_CLUSTER[3])
-    if (caFile is not None): cluster['certificate-authority'] = caFile
-    context.readCurrentCluster.return_value = (*CURRENT_CLUSTER[:3], cluster)
-    clusterCopy = dict(cluster)
+    (source, written) = (PinSource(), PinSource())
+    if (stanza == 'cluster'):
+        source['clusters'][0]['cluster'][key] = value
+        written['clusters'][0]['cluster'][key] = expected
+    if (stanza == 'user'):
+        source['users'][0]['user'][key] = value
+        written['users'][0]['user'][key] = expected
+    if (stanza == 'exec'):
+        source['users'][0]['user']['exec'] = {
+            'apiVersion': 'client.authentication.k8s.io/v1', key: value,
+        }
+        written['users'][0]['user']['exec'] = {
+            'apiVersion': 'client.authentication.k8s.io/v1', key: expected,
+        }
+    sourceCopy = copy.deepcopy(source)
+    context.readKubeCfg.return_value = source
     assert (MUT._PinKubeCfg('/synthetic/kubeconfig', approvedServer,
                             context.pinFile) == 'canned-digest')
-    context.readCurrentCluster.assert_called_once_with('/synthetic/kubeconfig')
-    pinned = dict(CURRENT_CLUSTER[3])
-    if (caFile is not None): pinned['certificate-authority'] = pinnedCaFile
-    # No user and so no credential: the runner takes those from `kCfg`.
+    context.readKubeCfg.assert_called_once_with('/synthetic/kubeconfig')
+    # Only the current context, its cluster and its user: nothing else of
+    #   `kCfg`, which the runner never reads.
     context.safeDump.assert_called_once_with(
-        PinnedConfig(pinned), sort_keys=False,
+        PinMapping(written), sort_keys=False,
     )
-    assert (cluster == clusterCopy)
+    assert (source == sourceCopy)
     context.pinFile.touch.assert_called_once_with(mode=0o600, exist_ok=False)
     context.pinFile.write_text.assert_called_once_with(
         'canned-pin-text', encoding='utf-8',
@@ -1826,19 +1928,46 @@ def test__PinKubeCfg_WritesOnlyTheCurrentContextAndCluster(
     context.sha256.assert_called_once_with(b'canned-pin-text')
 
 
-@pytest.mark.parametrize('current', [
+@pytest.mark.parametrize('source', [
     pytest.param(None, id='unresolved'),
+    pytest.param(PinSource(cluster={
+        'server': 'https://api.other.example:6443',
+    }), id='otherServer'),
+    pytest.param(PinSource(context={
+        'cluster': 'synthetic-cluster',
+    }), id='noUserName'),
+    pytest.param(PinSource(users=[]), id='noUser'),
+    pytest.param(PinSource(users=[
+        {'name': 'synthetic-user', 'user': {'token': 'synthetic-token'}},
+        {'name': 'synthetic-user', 'user': {'token': 'synthetic-token'}},
+    ]), id='twoUsers'),
+    pytest.param(PinSource(user='synthetic-token'), id='userNotMapping'),
+    # It writes refreshed tokens back to the file that holds it.
+    pytest.param(PinSource(user={'auth-provider': {
+        'name': 'oidc', 'config': {'id-token': 'synthetic-token'},
+    }}), id='authProvider'),
     pytest.param(
-        (*CURRENT_CLUSTER[:3], {'server': 'https://api.other.example:6443'}),
-        id='otherServer',
+        PinSource(user={'token': 'synthetic-token', 'unknown': 'x'}),
+        id='unknownUserKey',
     ),
+    pytest.param(PinSource(cluster={
+        'server': approvedServer, 'unknown': 'x',
+    }), id='unknownClusterKey'),
+    pytest.param(PinSource(context={
+        'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
+        'unknown': 'x',
+    }), id='unknownContextKey'),
+    pytest.param(PinSource(user={'exec': 'get-token'}), id='execNotMapping'),
+    pytest.param(PinSource(user={'exec': {
+        'command': 'get-token', 'unknown': 'x',
+    }}), id='unknownExecKey'),
 ])
-def test__PinKubeCfg_WritesNothingForAnotherCluster(
+def test__PinKubeCfg_WritesNothingForAnUnsupportedConfiguration(
     pinContext: SimpleNamespace,
-    current: tuple | None,
+    source: dict | None,
 ) -> None:
     context = pinContext
-    context.readCurrentCluster.return_value = current
+    context.readKubeCfg.return_value = source
     assert (MUT._PinKubeCfg('/synthetic/kubeconfig', approvedServer,
                             context.pinFile) is None)
     context.safeDump.assert_not_called()

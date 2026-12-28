@@ -281,11 +281,14 @@ def test_WatchByRunner_DispatchesTheInstalledRunnerWithOnlyItsSettings(
     # No inherited cluster fallback.
     assert ([name for name in BSODdet._BD__RUNNER_KUBE_ENV_DROP
              if name in env] == [])
-    # The private pin of the checked context and cluster, then the
-    #   kubeconfig whose cluster was checked (for the user credentials).
-    [pinFile, kCfg] = env['KUBECONFIG'].split(os.pathsep)
-    assert ((Path(pinFile).name, kCfg) == ('kubeconfig', install.kCfg))
-    assert not Path(pinFile).parent.exists()
+    # Only the per-run kubeconfig: nothing names the kubeconfig whose
+    #   cluster was checked, so no call can fall back to it.
+    pinFile = Path(env['KUBECONFIG'])
+    assert ((os.pathsep in env['KUBECONFIG'], pinFile.name) ==
+            (False, 'kubeconfig'))
+    assert ([name for (name, value) in env.items()
+             if (install.kCfg in value)] == [])
+    assert not pinFile.parent.exists()
     assert (dict(os.environ) == environ)
     assert ((run.result.exitStat, run.runID, run.outDir) ==
             (1, RUN_ID, install.artRoot / RUN_ID))
@@ -379,6 +382,24 @@ def UseARelativeKubeconfig(
     install.kCfg = Path(install.kCfg).name
 
 
+def UseAnAuthProvider(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
+        'user: {}', 'user: {auth-provider: {name: oidc}}',
+    ), encoding='utf-8')
+
+
+def DropTheUser(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
+        '- name: synthetic-user\n  user: {}\n', '',
+    ), encoding='utf-8')
+
+
 def KeepOnlyTheWatcher(
     install: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -391,6 +412,7 @@ def KeepOnlyTheWatcher(
 NO_RUNNER = 'No compatible executable passive runner at '
 NO_SERVER = 'names no single cluster server for its current context'
 NO_PATH = 'The `kCfg` must be one absolute kubeconfig path: '
+NO_PIN = 'does not support (e.g. `auth-provider`)'
 
 
 @parametrizeFxt
@@ -428,6 +450,9 @@ NO_PATH = 'The `kCfg` must be one absolute kubeconfig path: '
     pytest.param(
         UseARelativeKubeconfig, {}, NO_PATH, id='relativeKubeconfig',
     ),
+    # The per-run kubeconfig needs one user and supported settings.
+    pytest.param(UseAnAuthProvider, {}, NO_PIN, id='authProvider'),
+    pytest.param(DropTheUser, {}, NO_PIN, id='noUser'),
 ])
 def test_WatchByRunner_RefusesBeforeAnyStart(
     runnerStandIn: RunnerStandIn,
@@ -479,6 +504,13 @@ SECRET = 'synthetic-secret-token'
         id='otherCluster',
     ),
     pytest.param(f'current-context: [\n  token: {SECRET}\n', id='notYAML'),
+    # Refused when the per-run kubeconfig would be written.
+    pytest.param(
+        KUBECONFIG_TEXT.replace(
+            'user: {}', f'user: {{auth-provider: {{name: {SECRET}}}}}',
+        ),
+        id='authProvider',
+    ),
 ])
 def test_WatchByRunner_RefusesWithoutShowingTheKubeconfig(
     runnerStandIn: RunnerStandIn,
@@ -653,7 +685,8 @@ def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
         Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
             SERVER, 'https://api.other.example:6443',
         ), encoding='utf-8')
-        # The first `KUBECONFIG` file still pins the approved cluster.
+        # The per-run kubeconfig, the only one, still names the approved
+        #   cluster.
         pinned.append(Pinned(env))
 
     runnerStandIn.onCall = SwitchCluster
@@ -672,12 +705,12 @@ def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
 
 
 def PinFile(env: dict[str, str]) -> Path:
-    '''The private kubeconfig of a call, first in its `KUBECONFIG`.'''
-    return Path(env['KUBECONFIG'].split(os.pathsep)[0])
+    '''The per-run kubeconfig of a call: its only `KUBECONFIG`.'''
+    return Path(env['KUBECONFIG'])
 
 
 def Pinned(env: dict[str, str]) -> dict[str, Any]:
-    '''The parsed private kubeconfig of a call.'''
+    '''The parsed per-run kubeconfig of a call.'''
     return yaml.safe_load(PinFile(env).read_text(encoding='utf-8'))
 
 
@@ -698,7 +731,7 @@ def Pinned(env: dict[str, str]) -> dict[str, Any]:
         id='absolute',
     ),
 ])
-def test_WatchByRunner_PinsTheCheckedContextAndClusterForTheRun(
+def test_WatchByRunner_BindsTheRunToOnePerRunKubeconfig(
     runnerStandIn: RunnerStandIn,
     fxtBSODdet: BSODdet.FxtObjBSODdet,
     install: SimpleNamespace,
@@ -706,7 +739,8 @@ def test_WatchByRunner_PinsTheCheckedContextAndClusterForTheRun(
     pinnedCaFile: Callable[[Path], str] | None,
 ) -> None:
     kubeconfigText = KUBECONFIG_TEXT.replace(
-        'user: {}', f'user: {{token: {SECRET}}}',
+        'user: {}',
+        f'user: {{token: {SECRET}, client-certificate: certs/client.crt}}',
     )
     if (caFile is not None):
         kubeconfigText = kubeconfigText.replace(
@@ -730,10 +764,9 @@ def test_WatchByRunner_PinsTheCheckedContextAndClusterForTheRun(
     runnerStandIn.Play((1, WriteOutcome(True, False, DEADLINE_ERR)))
     run = WatchByRunner(fxtBSODdet, install)
     [(pinFile, dirMode, fileMode, pinText, pinned)] = seen
+    # Private to the user, as it holds the (synthetic) credentials.
     assert ((dirMode, fileMode) == (0o700, 0o600))
-    # No user entry, so no client credential: the runner takes those from
-    #   `kCfg`.
-    assert (SECRET not in pinText)
+    assert (pinText.count(SECRET) == 1)
     cluster = {'server': SERVER}
     if (pinnedCaFile is not None):
         cluster['certificate-authority'] = pinnedCaFile(Path(install.kCfg))
@@ -745,6 +778,12 @@ def test_WatchByRunner_PinsTheCheckedContextAndClusterForTheRun(
             'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
         }}],
         'clusters': [{'name': 'synthetic-cluster', 'cluster': cluster}],
+        # A rel. path is made absolute against the dir. of `kCfg`.
+        'users': [{'name': 'synthetic-user', 'user': {
+            'token': SECRET, 'client-certificate': str(
+                Path(install.kCfg).parent / 'certs' / 'client.crt',
+            ),
+        }}],
     })
     assert (run.outcome == 'noCrash')
     # The private dir. is removed once the runner exited.
@@ -776,8 +815,9 @@ def test_WatchByRunner_FailsARunWhosePinChangedDuringIt(
     assert ((run.isReady, run.outcome) == (True, 'failure'))
     assert ([record.getMessage() for record in caplog.records
              if (record.levelname == 'WARNING')] == [(
-        'The private kubeconfig that bound the runner to the approved '
-        'cluster changed during the run: its outcome is not verified.'
+        'The per-run kubeconfig that bound the runner to the approved '
+        'cluster changed or became unavailable during the run: its outcome '
+        'is not verified.'
     )])
 
 

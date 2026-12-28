@@ -226,7 +226,7 @@ watcher, network, CUT or VM is used.
 The `fxtBSODdet` runner contracts are in
 [`test--contract/fixtures/BSODdet/test_BSODdet_runner.py`](test--contract/fixtures/BSODdet/test_BSODdet_runner.py). They run the opt-in
 `WatchByRunner()` the same way, on a synthetic install whose runner holds an inert excerpt of the passive runner (never run) and a synthetic kubeconfig
-(no credentials), check its refusals, including an unapproved cluster, the private kubeconfig that pins the approved cluster for the run, and its
+(fake credentials), check its refusals, including an unapproved cluster or an unsupported kubeconfig, the per-run kubeconfig that binds the run, and its
 outcome classification on fabricated evidence, and drive the gate and verdict of the live runner test with stand-ins. Their installed-runner check
 runs only when a detector is installed at the default install path.
 

@@ -227,25 +227,30 @@ evidence, no process). It runs the installed passive pipeline runner, `bsod-runn
     ambiguous kubeconfig is refused, and no message shows its content or a server. This is checked after the checks above, just before the `artRoot`
     is listed and the runner starts. `oc --kubeconfig <kCfg> config view --minify -o jsonpath='{.clusters[0].cluster.server}'` prints the value
     from the local file.
-  - The checked context and cluster are pinned for the whole run: just before the start, the fixture reads `kCfg` again and, only if its current
-    cluster is still the approved one, writes a private kubeconfig (mode `0600`, in a new `0700` temporary directory without `:` in its path) with
-    exactly that `current-context`, context entry and cluster entry (its server and TLS settings; a relative `certificate-authority` is made absolute
-    against the directory of `kCfg`, as `client-go` resolves it). It holds no user entry, so no client credential; a cluster `proxy-url` with user
-    information, or cluster extensions, are copied with the cluster entry. The runner gets `KUBECONFIG=<pin>:<kCfg>`. The runner, the watcher and
-    their helpers (Tools pull request #24, commit `0ff4997`) reach the cluster only through `oc` and `virtctl`, which take the current context and
-    each context and cluster entry, as a whole, from the first file that sets them: every call of the run reaches the approved cluster even if
-    `kCfg` changes, while the user credentials, and their relative paths, still come from `kCfg`. The private directory is removed once the runner
-    exits. `client-go` skips a missing `KUBECONFIG` file, so a pin removed during the run would leave the later calls to `kCfg` alone: a changed or
-    removed pin is found only after the run (a pin changed and then restored is not found) and makes the outcome `failure`. As a conservative check,
-    a `kCfg` whose current context no longer targets the approved cluster after the run also makes it `failure`. Use a kubeconfig file that nothing
-    changes during the watch: a changed user entry in `kCfg` still changes the identity used against the approved cluster.
+  - The run gets one per-run kubeconfig and no other: just before the start, the fixture reads `kCfg` again and, only if its current cluster is still
+    the approved one, its context names exactly one user, and every setting is one it supports, writes a private kubeconfig (mode `0600`, in a new
+    `0700` temporary directory without `:` in its path) with exactly that `current-context`, context, cluster (server and TLS settings) and user
+    (authentication). Relative paths are made absolute against the directory of `kCfg`, as `client-go` resolves them: the cluster
+    `certificate-authority`, the user `client-certificate`, `client-key` and `tokenFile`, and an exec `command` with a path separator. Any other
+    setting, e.g. an `auth-provider`, which writes refreshed tokens back to its own file, is refused before the start. The runner gets
+    `KUBECONFIG=<per-run kubeconfig>` only: the runner, the watcher and their helpers (Tools pull request #24, commit `0ff4997`) reach the cluster only
+    through `oc` and `virtctl`, so no call of the run reads `kCfg` or `~/.kube/config`. If the per-run kubeconfig became unavailable, `oc` and
+    `virtctl` would have no kubeconfig; with the in-cluster and `KUBERNETES_MASTER` fallbacks withheld, only the credential-less legacy `client-go`
+    default server `http://localhost:8080` is left, never `kCfg`.
+  - Trust model: the per-run kubeconfig holds the user's credentials while the runner runs and is removed once it exits, unless the test process
+    itself is killed (keep `TMPDIR` on private local storage). It protects the run against later changes to `kCfg`, not against other processes of
+    the same user (or root), which can read or change the per-run kubeconfig, `kCfg` or the detector itself, nor against `oc` or `virtctl` preference
+    files of that user, which the fixture does not control. After the run, the fixture reports a per-run kubeconfig it finds changed or unavailable
+    (not one changed and restored) as a `failure` outcome; it also reports a `kCfg` whose current context no longer targets the approved cluster, a
+    sign that the operator changed clusters during the watch, as `failure`, although the run never read `kCfg`. Run it on a host and user account
+    trusted with that cluster's credentials.
 
 The runner gets the inherited environment without any `BSOD_*` variable (which could change its preflight or helpers), bash startup setting or cluster
 fallback (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, `KUBERNETES_MASTER`), then `bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
-`BSOD_DET__ARMED__TIMEOUT` (`fxtInf.bsodDetCfg.timeout.armed`, default: `3600`, when `bsodDetEnv` leaves it unset or empty), `BSOD_DET__EVIDENCE__DIR`
-(the resolved `artRoot`) and `KUBECONFIG` (`<pin>:<kCfg>`, above). Nothing skips or relaxes a runner or preflight check: the preflight and watcher
-settings that only the inherited environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`, `BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults.
-The runner needs the watcher prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the install path.
+`BSOD_DET__ARMED__TIMEOUT` (`fxtInf.bsodDetCfg.timeout.armed`, default: `3600`, when `bsodDetEnv` leaves it unset or empty), `BSOD_DET__EVIDENCE__DIR` (the
+resolved `artRoot`) and `KUBECONFIG` (the per-run kubeconfig, above). Nothing skips or relaxes a runner or preflight check: the preflight and watcher
+settings that only the inherited environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`, `BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults. The
+runner needs the watcher prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the install path.
 
 The observation is passive and bounded: the runner injects nothing and watches for a crash that happens on its own for `BSOD_DET__ARMED__TIMEOUT` seconds.
 It bounds its preflight (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds) and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds),
@@ -270,8 +275,8 @@ only from positive evidence of the runner and watcher of Tools pull request #24 
   - `startupFailure`: non-zero exit status, not armed, `ok` false and only `preflight` stage errors: the watcher's arming checks failed.
   - `failure`: anything else, failing closed. This includes a failure before the watcher writes a summary (e.g. the runner preflight, its readiness
     timeout or an earlier watcher check): the pinned runner reports it only in its exit status and messages, which other failures share, so it is not
-    told apart. It is also `failure` when the pin changed during the run or the current context of `kCfg` no longer targets the approved cluster
-    after it.
+    told apart. It is also `failure` when the per-run kubeconfig changed or became unavailable during the run, or the current context of `kCfg` no
+    longer targets the approved cluster after it.
 
 The explicitly selected live test `test--suites/ts--bsod/test_BSODdetRunner.py` (marker `bsod__runner`) calls it. Its autouse gate, which runs before the
 fixture is set up, skips it unless `-m bsod__runner` is the whole mark expression, and fails it unless `IENG_PYTEST____TS__BSOD____RUNNER_TARGET` names the

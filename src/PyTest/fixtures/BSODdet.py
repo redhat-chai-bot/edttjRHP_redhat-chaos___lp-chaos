@@ -127,6 +127,27 @@ _BD__RUNNER_SUMMARY_MODE = 'natural-rhov'
 _BD__RUNNER_NO_CRASH_ERR = (
     'armed observation phase exceeded {armed}s without a crash'
 )
+# The kubeconfig (`v1`) keys `_PinKubeCfg` copies into the per-run file;
+#   another key, e.g. an `auth-provider`, which writes refreshed tokens back
+#   to the file that holds it, is refused: a per-run copy could change its
+#   meaning. The path keys are resolved as `client-go` resolves them.
+_BD__KUBE_CONTEXT_KEYS = ('cluster', 'user', 'namespace', 'extensions')
+_BD__KUBE_CLUSTER_KEYS = (
+    'server', 'tls-server-name', 'insecure-skip-tls-verify',
+    'certificate-authority', 'certificate-authority-data', 'proxy-url',
+    'disable-compression', 'extensions',
+)
+_BD__KUBE_CLUSTER_PATH_KEYS = ('certificate-authority',)
+_BD__KUBE_USER_KEYS = (
+    'client-certificate', 'client-certificate-data', 'client-key',
+    'client-key-data', 'token', 'tokenFile', 'as', 'as-uid', 'as-groups',
+    'as-user-extra', 'username', 'password', 'exec', 'extensions',
+)
+_BD__KUBE_USER_PATH_KEYS = ('client-certificate', 'client-key', 'tokenFile')
+_BD__KUBE_EXEC_KEYS = (
+    'command', 'args', 'env', 'apiVersion', 'installHint',
+    'provideClusterInfo', 'interactiveMode',
+)
 # The runner requires Kubernetes DNS labels for the target.
 _BD__DNS_LABEL_RE = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
 
@@ -172,6 +193,75 @@ def _ReadSummary(outDir: Path) -> tuple[dict | None, Exception | None]:
     return (summary, summaryErr)
 
 
+def _ReadKubeCfg(kCfg: str) -> Any:
+    '''
+    Read and parse a kubeconfig file.
+
+    :param kCfg:
+        An absolute kubeconfig path.
+
+    :return:
+        The parsed content of the regular, readable YAML file, else `None`.
+    '''
+    kubeFile = Path(kCfg)
+    try:
+        return (
+            yaml.safe_load(kubeFile.read_text(encoding='utf-8'))
+            if kubeFile.is_file() else None
+        )
+    except (OSError, RecursionError, ValueError, yaml.YAMLError):
+        # The error is not kept: it can quote the file.
+        return None
+
+
+def _NamedEntry(items: Any, name: Any, key: str) -> Any:
+    '''
+    Look up a named kubeconfig entry.
+
+    :param items:
+        The entries, e.g. `contexts`.
+    :param name:
+        The entry name.
+    :param key:
+        The key of the entry value, e.g. `context`.
+
+    :return:
+        The `key` value of the only `items` entry named `name` (a non-empty
+        `str`), else `None`.
+    '''
+    if not (isinstance(items, list) and isinstance(name, str) and name):
+        return None
+    found = [
+        item.get(key) for item in items
+        if isinstance(item, dict) and (item.get('name') == name)
+    ]
+    return found[0] if (len(found) == 1) else None
+
+
+def _CurrentCluster(kubeCfg: Any) -> tuple[str, dict, str, dict] | None:
+    '''
+    Resolve the current context of a parsed kubeconfig and its cluster.
+
+    :param kubeCfg:
+        The parsed kubeconfig (`_ReadKubeCfg`).
+
+    :return:
+        `(contextName, context, clusterName, cluster)`: the only context
+        named `current-context` and the only cluster it names, which has a
+        non-empty `server`; else `None`.
+    '''
+    if not isinstance(kubeCfg, dict):
+        return None
+    contextName = kubeCfg.get('current-context')
+    context = _NamedEntry(kubeCfg.get('contexts'), contextName, 'context')
+    clusterName = context.get('cluster') if isinstance(context, dict) else None
+    cluster = _NamedEntry(kubeCfg.get('clusters'), clusterName, 'cluster')
+    server = cluster.get('server') if isinstance(cluster, dict) else None
+    if not (isinstance(server, str) and server):
+        return None
+    return (contextName, context, clusterName, cluster)
+
+
 def _ReadCurrentCluster(kCfg: str) -> tuple[str, dict, str, dict] | None:
     '''
     Read the current context of a kubeconfig file and the cluster it names.
@@ -180,44 +270,11 @@ def _ReadCurrentCluster(kCfg: str) -> tuple[str, dict, str, dict] | None:
         An absolute kubeconfig path.
 
     :return:
-        `(contextName, context, clusterName, cluster)`: the only context
-        named `current-context` and the only cluster it names, which has a
-        non-empty `server`; or `None` when the file is not a regular,
-        readable kubeconfig file with exactly one such context and cluster.
+        `_CurrentCluster` of `_ReadKubeCfg`: `None` unless the file is a
+        regular, readable kubeconfig file with exactly one such context and
+        cluster.
     '''
-    kubeFile = Path(kCfg)
-    try:
-        kubeCfg = (
-            yaml.safe_load(kubeFile.read_text(encoding='utf-8'))
-            if kubeFile.is_file() else None
-        )
-    except (OSError, RecursionError, ValueError, yaml.YAMLError):
-        # The error is not kept: it can quote the file.
-        kubeCfg = None
-
-    def Named(items: Any, name: Any, key: str) -> Any:
-        '''
-        The `key` value of the only `items` entry named `name` (a non-empty
-        `str`), or `None`.
-        '''
-        if not (isinstance(items, list) and isinstance(name, str) and name):
-            return None
-        found = [
-            item.get(key) for item in items
-            if isinstance(item, dict) and (item.get('name') == name)
-        ]
-        return found[0] if (len(found) == 1) else None
-
-    if not isinstance(kubeCfg, dict):
-        return None
-    contextName = kubeCfg.get('current-context')
-    context = Named(kubeCfg.get('contexts'), contextName, 'context')
-    clusterName = context.get('cluster') if isinstance(context, dict) else None
-    cluster = Named(kubeCfg.get('clusters'), clusterName, 'cluster')
-    server = cluster.get('server') if isinstance(cluster, dict) else None
-    if not (isinstance(server, str) and server):
-        return None
-    return (contextName, context, clusterName, cluster)
+    return _CurrentCluster(_ReadKubeCfg(kCfg))
 
 
 def _ReadKubeServer(kCfg: str) -> str | None:
@@ -259,19 +316,18 @@ def _FileDigest(path: Path) -> str | None:
 
 def _PinKubeCfg(kCfg: str, server: str, pinFile: Path) -> str | None:
     '''
-    Write a kubeconfig that binds the runner to the current context of `kCfg`
-    and its cluster, `server`.
+    Write the per-run kubeconfig of the runner: the current context of `kCfg`
+    and its cluster, `server`, and user.
 
-    `client-go` (thus `oc` and `virtctl`) takes `current-context` and each
-    context and cluster, as a whole, from the first `KUBECONFIG` file that
-    sets them, and resolves a relative path against the dir. of the file
-    holding its stanza. With `KUBECONFIG=<pinFile>:<kCfg>`, the runner keeps
-    this context and cluster (its server and TLS settings) for every call,
-    even if `kCfg` changes, and still takes its user credentials, which
-    `pinFile` never holds, from `kCfg`. As `client-go` skips a missing
-    `KUBECONFIG` file, a `pinFile` removed during the run would leave the
-    later calls to `kCfg` alone: keep its private dir. until the runner
-    exits.
+    The runner gets it as its only `KUBECONFIG`, so `oc` and `virtctl` take
+    their context, cluster (server and TLS settings) and user (authentication)
+    from it alone for every call of the run, never from `kCfg`, which may
+    change. It holds only those entries, with their relative paths resolved
+    as `client-go` resolves them against the dir. of `kCfg`: the cluster
+    `certificate-authority`, the user `client-certificate`, `client-key` and
+    `tokenFile`, and an exec `command` that holds a path separator. So it
+    holds the user's credentials for the run: its private dir. must be
+    removed once the runner exits.
 
     :param kCfg:
         An absolute kubeconfig path.
@@ -282,25 +338,49 @@ def _PinKubeCfg(kCfg: str, server: str, pinFile: Path) -> str | None:
 
     :return:
         The SHA-256 hex digest of the written content. `None`, with nothing
-        written, unless the current context of `kCfg` still names exactly
-        one context and cluster (`_ReadCurrentCluster`) whose `server` is
-        `server`; `None` also when writing fails (a partial `pinFile` is
-        left to the removal of its private dir.). Only the digest leaves
-        this function.
+        written, unless the current context of `kCfg` still names exactly one
+        context and cluster (`_CurrentCluster`) whose `server` is `server`,
+        and exactly one user, and they set only `_BD__KUBE_CONTEXT_KEYS`,
+        `_BD__KUBE_CLUSTER_KEYS`, `_BD__KUBE_USER_KEYS` and (in a mapping
+        `exec`) `_BD__KUBE_EXEC_KEYS`; `None` also when writing fails (a
+        partial `pinFile` is left to the removal of its private dir.). Only
+        the digest leaves this function.
     '''
-    current = _ReadCurrentCluster(kCfg)
+    kubeCfg = _ReadKubeCfg(kCfg)
+    current = _CurrentCluster(kubeCfg)
     if current is None:
         return None
     (contextName, context, clusterName, cluster) = current
-    if (cluster['server'] != server):
+    userName = context.get('user')
+    user = _NamedEntry(kubeCfg.get('users'), userName, 'user')
+    execCfg = user.get('exec', {}) if isinstance(user, dict) else None
+    if not (
+        (cluster['server'] == server) and isinstance(execCfg, dict) and
+        set(context).issubset(_BD__KUBE_CONTEXT_KEYS) and
+        set(cluster).issubset(_BD__KUBE_CLUSTER_KEYS) and
+        set(user).issubset(_BD__KUBE_USER_KEYS) and
+        set(execCfg).issubset(_BD__KUBE_EXEC_KEYS)
+    ):
         return None
-    cluster = dict(cluster)
-    caFile = cluster.get('certificate-authority')
-    if isinstance(caFile, str) and caFile and not os.path.isabs(caFile):
-        # As `ResolveLocalPaths`: rel. to the dir. of `kCfg`, lexically.
-        cluster['certificate-authority'] = os.path.normpath(
-            os.path.join(os.path.dirname(kCfg), caFile)
-        )
+    baseDir = os.path.dirname(kCfg)
+
+    def Resolved(stanza: dict, pathKeys: tuple[str, ...]) -> dict:
+        '''A copy with each relative `pathKeys` path made absolute.'''
+        stanza = dict(stanza)
+        for key in pathKeys:
+            path = stanza.get(key)
+            if isinstance(path, str) and path and not os.path.isabs(path):
+                # As `ResolveLocalPaths`: against `baseDir`, lexically.
+                stanza[key] = os.path.normpath(os.path.join(baseDir, path))
+        return stanza
+
+    cluster = Resolved(cluster, _BD__KUBE_CLUSTER_PATH_KEYS)
+    user = Resolved(user, _BD__KUBE_USER_PATH_KEYS)
+    command = execCfg.get('command')
+    if isinstance(command, str) and (os.sep in command):
+        # Only an exec command with a path separator is not looked up in
+        #   `PATH`.
+        user['exec'] = Resolved(execCfg, ('command',))
     try:
         pinText = yaml.safe_dump({
             'apiVersion': 'v1',
@@ -308,6 +388,7 @@ def _PinKubeCfg(kCfg: str, server: str, pinFile: Path) -> str | None:
             'current-context': contextName,
             'contexts': [{'name': contextName, 'context': context}],
             'clusters': [{'name': clusterName, 'cluster': cluster}],
+            'users': [{'name': userName, 'user': user}],
         }, sort_keys=False)
         pinFile.touch(mode=0o600, exist_ok=False)
         pinFile.write_text(pinText, encoding='utf-8')
@@ -618,18 +699,22 @@ class BSODdet:
             one absolute path of a regular kubeconfig file, which names
             exactly one such context and cluster (checked after the
             checks above, just before the `artRoot` is listed and the
-            runner starts), and which still does when it is pinned
-            (`_PinKubeCfg`) into a private dir.
+            runner starts), and which still does, with exactly one user
+            and only supported settings, when the per-run kubeconfig is
+            written (`_PinKubeCfg`) into a private dir.
         There is no fallback to `Watch`.
 
         The runner gets the inherited environment without any `BSOD_*`,
         bash startup and `_BD__RUNNER_KUBE_ENV_DROP` Env. Var., then
         `bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
         `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__EVIDENCE__DIR` (the resolved
-        `artRoot`) and `KUBECONFIG`: `<pinFile>:<kCfg>`, where `pinFile`
-        (`_PinKubeCfg`) binds every call of the run to the checked context
-        and cluster, and `kCfg` provides the user credentials. The private
-        dir. of `pinFile` is removed once the runner exits.
+        `artRoot`) and `KUBECONFIG`: only the per-run kubeconfig
+        (`_PinKubeCfg`), with the checked context, cluster and user, so no
+        call of the run falls back to `kCfg`. It holds the user's
+        credentials; its private dir. (mode `0700`, the file `0600`) is
+        removed once the runner exits, unless the test process itself is
+        killed. This does not isolate the run from other processes of the
+        same user, which can read or change it.
 
         See `docs/guide--BSODdet.md` for prerequisites, side effects and
         artifacts.
@@ -652,10 +737,12 @@ class BSODdet:
                             (see `_RunnerOutcome`): only `capture` and
                             `noCrash` are verified results of a watch.
                             It is `failure` (and a warning is logged)
-                            when `pinFile` changed during the run, or the
+                            when the per-run kubeconfig changed or became
+                            unavailable during the run, or, as a signal
+                            that the operator changed clusters during the
+                            watch (the run never reads `kCfg`), when the
                             current context of `kCfg` no longer targets
-                            the approved cluster after it: use a
-                            kubeconfig nothing changes during a watch.
+                            the approved cluster after it.
 
         :raises RunnerWatchRefused:
             A check above failed.
@@ -765,10 +852,12 @@ class BSODdet:
             if pinDigest is None:
                 raise RunnerWatchRefused(
                     'Cannot bind the runner to the approved cluster: the '
-                    f'current context of the kubeconfig `{kCfg}` changed '
-                    'or cannot be pinned.'
+                    f'current context of the kubeconfig `{kCfg}` changed, '
+                    'has no single user, or uses a setting the per-run '
+                    'kubeconfig does not support (e.g. `auth-provider`).'
                 )
-            runnerEnv['KUBECONFIG'] = f'{pinFile}{os.pathsep}{kCfg}'
+            # The only kubeconfig of the run: no fallback to `kCfg`.
+            runnerEnv['KUBECONFIG'] = str(pinFile)
             result = CmdExec().Run(
                 [str(runnerScr), *_BD__RUNNER_ARGS],
                 warnOnFail=False,
@@ -783,9 +872,9 @@ class BSODdet:
             shutil.rmtree(pinDir, ignore_errors=True)
         if not isPinned:
             logs.warning(
-                'The private kubeconfig that bound the runner to the '
-                'approved cluster changed during the run: its outcome is '
-                'not verified.'
+                'The per-run kubeconfig that bound the runner to the '
+                'approved cluster changed or became unavailable during the '
+                'run: its outcome is not verified.'
             )
 
         # This run's dir. is the one new run dir. in `artRoot`.
@@ -805,9 +894,9 @@ class BSODdet:
             (None, None) if (outDir is None) else _ReadSummary(outDir)
         )
         isReady = (outDir is not None) and _ReadReady(outDir, runID)
-        # Conservative: the pin bound the cluster, but a `kCfg` whose current
-        #   cluster changed during the watch was not left alone as required
-        #   (the runner read its user entry for each call).
+        # A deliberate signal: the run never reads `kCfg`, but the operator
+        #   changed its cluster during the watch, so the run is not taken
+        #   as verified.
         try:
             isSameCluster = (_KubeServer(kCfg) == approvedServer)
         except RunnerWatchRefused:
