@@ -2,6 +2,7 @@ import dataclasses
 from datetime import timezone
 import importlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import sys
 from types import SimpleNamespace
@@ -20,6 +21,8 @@ watchScr = '/synthetic/bsodDet/src/scripts/host/bsod-watcher.sh'
 runnerScr = '/synthetic/bsodDet/src/scripts/bsod-pipeline/bsod-runner.sh'
 runnerRunID = '20261201T020304Z-watch-4242-17'
 approvedServer = 'https://api.synthetic.example:6443'
+pinDir = '/synthetic/pin-dir'
+pinPath = f'{pinDir}/kubeconfig'
 # Every text the Fixture requires of the installed runner, and nothing else.
 runnerText = '\n'.join(MUT._BD__RUNNER_CONTRACT)
 
@@ -635,7 +638,16 @@ def RunnerContext(
     access = mock.Mock(return_value=True)
     monkeypatch.setattr(MUT, 'os', SimpleNamespace(
         environ=boundary.environ, access=access, X_OK=mock.sentinel.X_OK,
+        pathsep=':',
     ))
+    mkdtemp = mock.Mock(return_value=pinDir)
+    monkeypatch.setattr(MUT, 'tempfile', SimpleNamespace(mkdtemp=mkdtemp))
+    rmtree = mock.Mock()
+    monkeypatch.setattr(MUT, 'shutil', SimpleNamespace(rmtree=rmtree))
+    pinKubeCfg = mock.Mock(return_value='canned-digest')
+    monkeypatch.setattr(MUT, '_PinKubeCfg', pinKubeCfg)
+    fileDigest = mock.Mock(return_value='canned-digest')
+    monkeypatch.setattr(MUT, '_FileDigest', fileDigest)
     readSummary = mock.Mock(return_value=(boundary.summary, None))
     monkeypatch.setattr(MUT, '_ReadSummary', readSummary)
     kubeServer = mock.Mock(return_value=approvedServer)
@@ -660,6 +672,8 @@ def RunnerContext(
         **vars(context), access=access, readSummary=readSummary,
         kubeServer=kubeServer, readReady=readReady,
         runnerOutcome=runnerOutcome, runner=runner, artRoot=artRoot,
+        mkdtemp=mkdtemp, rmtree=rmtree, pinKubeCfg=pinKubeCfg,
+        fileDigest=fileDigest,
     )
 
 
@@ -673,7 +687,8 @@ def ExpectedRunnerEnv(**settings: str) -> dict[str, str]:
         'BSOD_DET__VM__NAME': 'vm-one',
         'BSOD_DET__ARMED__TIMEOUT': '3600',
         'BSOD_DET__EVIDENCE__DIR': '/synthetic/evidence',
-        'KUBECONFIG': '/synthetic/kubeconfig',
+        # The pinned context and cluster first, then the user's kubeconfig.
+        'KUBECONFIG': f'{pinPath}:/synthetic/kubeconfig',
         **settings,
     }
 
@@ -738,11 +753,24 @@ def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
     def Run(*args: object, **kwargs: object) -> SimpleNamespace:
         # The artifact root is listed before and after the runner only.
         assert (context.artRoot.iterdir.call_count == 1)
-        # The cluster is checked once, before the start.
+        # The cluster is checked once and pinned, before the start.
         context.kubeServer.assert_called_once_with('/synthetic/kubeconfig')
+        context.mkdtemp.assert_called_once_with(prefix='bsodDet-kubeconfig-')
+        context.pinKubeCfg.assert_called_once_with(
+            '/synthetic/kubeconfig', approvedServer,
+            boundary.paths.Make(pinPath),
+        )
+        context.fileDigest.assert_not_called()
+        context.rmtree.assert_not_called()
         return boundary.cmdRes
 
+    def FileDigest(path: object) -> str:
+        # The pin is checked before its private dir. is removed.
+        context.rmtree.assert_not_called()
+        return 'canned-digest'
+
     boundary.commandRun.side_effect = Run
+    context.fileDigest.side_effect = FileDigest
     result = context.bsodDet.WatchByRunner('vm-one')
     context.config.__or__.assert_called_once_with(SimpleNamespace(payload={}))
     context.access.assert_called_once_with(
@@ -767,6 +795,10 @@ def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
     # Checked again after the run, which read `kCfg` for each call.
     assert (context.kubeServer.call_args_list ==
             [mock.call('/synthetic/kubeconfig')] * 2)
+    context.fileDigest.assert_called_once_with(context.boundary.paths.Make(
+        pinPath,
+    ))
+    AssertPinRemoved(context)
     context.runnerOutcome.assert_called_once_with(
         7, True, boundary.summary, ('synthetic-ns', 'vm-one', runnerRunID),
         '3600',
@@ -811,6 +843,12 @@ def test_WatchByRunner_DefaultsUnsetOrEmptyArmedTimeout(
     assert (context.boundary.environ == environ)
     assert (context.detCfg.bsodDetEnv == configured)
     assert (context.detCfg.timeout == SimpleNamespace(armed='7200'))
+
+
+def AssertPinRemoved(context: SimpleNamespace, path: str = pinDir) -> None:
+    context.rmtree.assert_called_once_with(
+        context.boundary.paths.Make(path), ignore_errors=True,
+    )
 
 
 def AssertStartedNothing(
@@ -1159,8 +1197,10 @@ def test_WatchByRunner_ChecksAndPassesTheSameKubeconfig(
     context.bsodDet.WatchByRunner('vm-one')
     assert (context.kubeServer.call_args_list ==
             [mock.call(mock.sentinel.kCfg)] * 2)
+    assert (context.pinKubeCfg.call_args.args[:2] ==
+            (mock.sentinel.kCfg, approvedServer))
     env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
-    assert (env['KUBECONFIG'] is mock.sentinel.kCfg)
+    assert (env['KUBECONFIG'] == f'{pinPath}:{mock.sentinel.kCfg}')
 
 
 @pytest.mark.parametrize('afterRun', [
@@ -1231,22 +1271,12 @@ def KubeFileContext(
     return SimpleNamespace(kubeFile=kubeFile, safeLoad=safeLoad)
 
 
-def test__ReadKubeServer_ReturnsTheServerOfTheCurrentContextCluster(
-    kubeFileContext: SimpleNamespace,
-) -> None:
-    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') == approvedServer)
-    kubeFileContext.kubeFile.read_text.assert_called_once_with(
-        encoding='utf-8',
-    )
-    kubeFileContext.safeLoad.assert_called_once_with('canned-kubeconfig-text')
-
-
-def test__ReadKubeServer_ReadsOnlyARegularFile(
+def test__ReadCurrentCluster_ReadsOnlyARegularFile(
     kubeFileContext: SimpleNamespace,
 ) -> None:
     # E.g. a FIFO, which each reader could read differently.
     kubeFileContext.kubeFile.is_file.return_value = False
-    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+    assert (MUT._ReadCurrentCluster('/synthetic/kubeconfig') is None)
     kubeFileContext.kubeFile.read_text.assert_not_called()
 
 
@@ -1263,14 +1293,14 @@ def test__ReadKubeServer_ReadsOnlyARegularFile(
     ),
     pytest.param(None, RecursionError('synthetic-secret-token'), id='tooDeep'),
 ])
-def test__ReadKubeServer_ReturnsNoneForAnUnreadableFile(
+def test__ReadCurrentCluster_ReturnsNoneForAnUnreadableFile(
     kubeFileContext: SimpleNamespace,
     readErr: Exception | None,
     loadErr: Exception | None,
 ) -> None:
     kubeFileContext.kubeFile.read_text.side_effect = readErr
     kubeFileContext.safeLoad.side_effect = loadErr
-    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+    assert (MUT._ReadCurrentCluster('/synthetic/kubeconfig') is None)
 
 
 @pytest.mark.parametrize('kubeCfg', [
@@ -1319,12 +1349,30 @@ def test__ReadKubeServer_ReturnsNoneForAnUnreadableFile(
     pytest.param(KubeCfg(server=''), id='emptyServer'),
     pytest.param(KubeCfg(server=6443), id='serverNotStr'),
 ])
-def test__ReadKubeServer_ReturnsNoneWithoutASingleServer(
+def test__ReadCurrentCluster_ReturnsNoneWithoutASingleServer(
     kubeFileContext: SimpleNamespace,
     kubeCfg: object,
 ) -> None:
     kubeFileContext.safeLoad.return_value = kubeCfg
-    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+    assert (MUT._ReadCurrentCluster('/synthetic/kubeconfig') is None)
+
+
+@pytest.mark.parametrize(('current', 'expected'), [
+    pytest.param(
+        ('synthetic-ctx', {}, 'synthetic-cluster', {'server': approvedServer}),
+        approvedServer, id='server',
+    ),
+    pytest.param(None, None, id='noCurrentCluster'),
+])
+def test__ReadKubeServer_ReturnsOnlyTheCurrentClusterServer(
+    monkeypatch: pytest.MonkeyPatch,
+    current: tuple | None,
+    expected: str | None,
+) -> None:
+    readCurrentCluster = mock.Mock(return_value=current)
+    monkeypatch.setattr(MUT, '_ReadCurrentCluster', readCurrentCluster)
+    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') == expected)
+    readCurrentCluster.assert_called_once_with('/synthetic/kubeconfig')
 
 
 @pytest.fixture(name='kubeContext')
@@ -1576,3 +1624,243 @@ def test__RunnerOutcome_FailsWithoutARunID() -> None:
         1, True, RunnerSummary(False, DEADLINE_ERR, runId=None),
         ('synthetic-ns', 'vm-one', None), '3600',
     ) == 'failure')
+
+
+def test_WatchByRunner_RefusesWhatItCannotPin(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    context.pinKubeCfg.return_value = None
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        'Cannot bind the runner to the approved cluster: the current context '
+        'of the kubeconfig `/synthetic/kubeconfig` changed or cannot be '
+        'pinned.'
+    ))
+    context.boundary.commandFactory.assert_not_called()
+    AssertPinRemoved(context)
+
+
+def test_WatchByRunner_RefusesWithoutAPrivateDir(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    err = PermissionError('synthetic')
+    context.mkdtemp.side_effect = err
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        f'Cannot create a private kubeconfig dir.: {err!r}.'
+    ))
+    assert (raised.value.__cause__ is err)
+    context.pinKubeCfg.assert_not_called()
+    context.boundary.commandFactory.assert_not_called()
+    context.rmtree.assert_not_called()
+
+
+def test_WatchByRunner_RefusesAPinPathItCannotListInKubeconfig(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    context.mkdtemp.return_value = '/synthetic/pin:dir'
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        'The private kubeconfig path `/synthetic/pin:dir/kubeconfig` cannot '
+        'be listed in `KUBECONFIG` (it holds `:`): set `TMPDIR` to a dir. '
+        'without it.'
+    ))
+    context.pinKubeCfg.assert_not_called()
+    context.boundary.commandFactory.assert_not_called()
+    AssertPinRemoved(context, '/synthetic/pin:dir')
+
+
+@pytest.mark.parametrize('digest', [
+    pytest.param('other-digest', id='changed'),
+    pytest.param(None, id='removed'),
+])
+def test_WatchByRunner_FailsARunWhosePinChangedDuringIt(
+    runnerContext: SimpleNamespace,
+    digest: str | None,
+) -> None:
+    context = runnerContext
+    context.fileDigest.return_value = digest
+    result = context.bsodDet.WatchByRunner('vm-one')
+    context.boundary.commandRun.assert_called_once()
+    context.runnerOutcome.assert_not_called()
+    assert ((result.runID, result.outcome) == (runnerRunID, 'failure'))
+    context.boundary.logs.warning.assert_called_once_with(
+        'The private kubeconfig that bound the runner to the approved '
+        'cluster changed during the run: its outcome is not verified.'
+    )
+    AssertPinRemoved(context)
+
+
+def test_WatchByRunner_RemovesThePinWhenTheRunRaises(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    context.boundary.commandRun.side_effect = RuntimeError('synthetic')
+    with pytest.raises(RuntimeError):
+        context.bsodDet.WatchByRunner('vm-one')
+    AssertPinRemoved(context)
+
+
+def test__ReadCurrentCluster_ReturnsTheCurrentContextAndCluster(
+    kubeFileContext: SimpleNamespace,
+) -> None:
+    assert (MUT._ReadCurrentCluster('/synthetic/kubeconfig') == (
+        'synthetic-ctx',
+        {'cluster': 'synthetic-cluster', 'user': 'synthetic-user'},
+        'synthetic-cluster',
+        {'server': approvedServer},
+    ))
+    kubeFileContext.kubeFile.read_text.assert_called_once_with(
+        encoding='utf-8',
+    )
+    kubeFileContext.safeLoad.assert_called_once_with('canned-kubeconfig-text')
+
+
+@pytest.fixture(name='digestContext')
+def DigestContext(
+    testBoundaries: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    sha256 = mock.Mock(return_value=SimpleNamespace(
+        hexdigest=mock.Mock(return_value='canned-digest'),
+    ))
+    monkeypatch.setattr(MUT, 'hashlib', SimpleNamespace(sha256=sha256))
+    return SimpleNamespace(boundary=testBoundaries, sha256=sha256)
+
+
+def test__FileDigest_HashesTheFileContent(
+    digestContext: SimpleNamespace,
+) -> None:
+    path = digestContext.boundary.paths.Make(pinPath)
+    path.read_bytes.return_value = b'canned-bytes'
+    assert (MUT._FileDigest(path) == 'canned-digest')
+    digestContext.sha256.assert_called_once_with(b'canned-bytes')
+
+
+def test__FileDigest_ReturnsNoneForAnUnreadableFile(
+    digestContext: SimpleNamespace,
+) -> None:
+    path = digestContext.boundary.paths.Make(pinPath)
+    path.read_bytes.side_effect = FileNotFoundError('synthetic')
+    assert (MUT._FileDigest(path) is None)
+    digestContext.sha256.assert_not_called()
+
+
+CURRENT_CLUSTER = (
+    'synthetic-ctx',
+    {'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
+     'namespace': 'synthetic-ns'},
+    'synthetic-cluster',
+    {'server': approvedServer, 'certificate-authority-data': 'Q0E='},
+)
+
+
+@pytest.fixture(name='pinContext')
+def PinContext(
+    digestContext: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    readCurrentCluster = mock.Mock(return_value=CURRENT_CLUSTER)
+    monkeypatch.setattr(MUT, '_ReadCurrentCluster', readCurrentCluster)
+    safeDump = mock.Mock(return_value='canned-pin-text')
+    monkeypatch.setattr(MUT, 'yaml', SimpleNamespace(
+        safe_dump=safeDump, YAMLError=SyntheticYAMLError,
+    ))
+    monkeypatch.setattr(MUT, 'os', SimpleNamespace(path=os.path))
+    pinFile = digestContext.boundary.paths.Make(pinPath)
+    return SimpleNamespace(
+        **vars(digestContext), readCurrentCluster=readCurrentCluster,
+        safeDump=safeDump, pinFile=pinFile,
+    )
+
+
+def PinnedConfig(cluster: dict) -> dict:
+    '''The kubeconfig `_PinKubeCfg` writes for `CURRENT_CLUSTER`.'''
+    return {
+        'apiVersion': 'v1',
+        'kind': 'Config',
+        'current-context': 'synthetic-ctx',
+        'contexts': [{'name': 'synthetic-ctx', 'context': CURRENT_CLUSTER[1]}],
+        'clusters': [{'name': 'synthetic-cluster', 'cluster': cluster}],
+    }
+
+
+@pytest.mark.parametrize(('caFile', 'pinnedCaFile'), [
+    pytest.param(None, None, id='noFile'),
+    pytest.param('', '', id='empty'),
+    pytest.param('/etc/pki/ca.crt', '/etc/pki/ca.crt', id='absolute'),
+    pytest.param('ca.crt', '/synthetic/ca.crt', id='relative'),
+    pytest.param('../pki/./ca.crt', '/pki/ca.crt', id='relativeUp'),
+    pytest.param(7, 7, id='notString'),
+])
+def test__PinKubeCfg_WritesOnlyTheCurrentContextAndCluster(
+    pinContext: SimpleNamespace,
+    caFile: object,
+    pinnedCaFile: object,
+) -> None:
+    context = pinContext
+    cluster = dict(CURRENT_CLUSTER[3])
+    if (caFile is not None): cluster['certificate-authority'] = caFile
+    context.readCurrentCluster.return_value = (*CURRENT_CLUSTER[:3], cluster)
+    clusterCopy = dict(cluster)
+    assert (MUT._PinKubeCfg('/synthetic/kubeconfig', approvedServer,
+                            context.pinFile) == 'canned-digest')
+    context.readCurrentCluster.assert_called_once_with('/synthetic/kubeconfig')
+    pinned = dict(CURRENT_CLUSTER[3])
+    if (caFile is not None): pinned['certificate-authority'] = pinnedCaFile
+    # No user and so no credential: the runner takes those from `kCfg`.
+    context.safeDump.assert_called_once_with(
+        PinnedConfig(pinned), sort_keys=False,
+    )
+    assert (cluster == clusterCopy)
+    context.pinFile.touch.assert_called_once_with(mode=0o600, exist_ok=False)
+    context.pinFile.write_text.assert_called_once_with(
+        'canned-pin-text', encoding='utf-8',
+    )
+    context.sha256.assert_called_once_with(b'canned-pin-text')
+
+
+@pytest.mark.parametrize('current', [
+    pytest.param(None, id='unresolved'),
+    pytest.param(
+        (*CURRENT_CLUSTER[:3], {'server': 'https://api.other.example:6443'}),
+        id='otherServer',
+    ),
+])
+def test__PinKubeCfg_WritesNothingForAnotherCluster(
+    pinContext: SimpleNamespace,
+    current: tuple | None,
+) -> None:
+    context = pinContext
+    context.readCurrentCluster.return_value = current
+    assert (MUT._PinKubeCfg('/synthetic/kubeconfig', approvedServer,
+                            context.pinFile) is None)
+    context.safeDump.assert_not_called()
+    context.pinFile.touch.assert_not_called()
+
+
+@pytest.mark.parametrize('failure', [
+    pytest.param('dump', id='notDumpable'),
+    pytest.param('touch', id='exists'),
+    pytest.param('write', id='unwritable'),
+])
+def test__PinKubeCfg_ReturnsNoneWhenItCannotWrite(
+    pinContext: SimpleNamespace,
+    failure: str,
+) -> None:
+    context = pinContext
+    if (failure == 'dump'):
+        context.safeDump.side_effect = SyntheticYAMLError('synthetic')
+    if (failure == 'touch'):
+        context.pinFile.touch.side_effect = FileExistsError('synthetic')
+    if (failure == 'write'):
+        context.pinFile.write_text.side_effect = PermissionError('synthetic')
+    assert (MUT._PinKubeCfg('/synthetic/kubeconfig', approvedServer,
+                            context.pinFile) is None)
+    context.sha256.assert_not_called()

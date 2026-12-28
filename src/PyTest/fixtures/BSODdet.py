@@ -16,11 +16,14 @@ Dependencies:
 from collections.abc import Generator
 import dataclasses
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Any
 from uuid import uuid4
 
@@ -169,19 +172,17 @@ def _ReadSummary(outDir: Path) -> tuple[dict | None, Exception | None]:
     return (summary, summaryErr)
 
 
-def _ReadKubeServer(kCfg: str) -> str | None:
+def _ReadCurrentCluster(kCfg: str) -> tuple[str, dict, str, dict] | None:
     '''
-    Read the cluster server of the current context of a kubeconfig file.
-
-    Only the server leaves this function, so no frame of a refusal holds the
-    file content (e.g. its credentials).
+    Read the current context of a kubeconfig file and the cluster it names.
 
     :param kCfg:
         An absolute kubeconfig path.
 
     :return:
-        The non-empty `server` of the only cluster named by the only context
-        named `current-context`, or `None` when the file is not a regular,
+        `(contextName, context, clusterName, cluster)`: the only context
+        named `current-context` and the only cluster it names, which has a
+        non-empty `server`; or `None` when the file is not a regular,
         readable kubeconfig file with exactly one such context and cluster.
     '''
     kubeFile = Path(kCfg)
@@ -209,16 +210,110 @@ def _ReadKubeServer(kCfg: str) -> str | None:
 
     if not isinstance(kubeCfg, dict):
         return None
-    context = Named(
-        kubeCfg.get('contexts'), kubeCfg.get('current-context'), 'context',
-    )
-    cluster = Named(
-        kubeCfg.get('clusters'),
-        context.get('cluster') if isinstance(context, dict) else None,
-        'cluster',
-    )
+    contextName = kubeCfg.get('current-context')
+    context = Named(kubeCfg.get('contexts'), contextName, 'context')
+    clusterName = context.get('cluster') if isinstance(context, dict) else None
+    cluster = Named(kubeCfg.get('clusters'), clusterName, 'cluster')
     server = cluster.get('server') if isinstance(cluster, dict) else None
-    return server if (isinstance(server, str) and server) else None
+    if not (isinstance(server, str) and server):
+        return None
+    return (contextName, context, clusterName, cluster)
+
+
+def _ReadKubeServer(kCfg: str) -> str | None:
+    '''
+    Read the cluster server of the current context of a kubeconfig file.
+
+    Only the server leaves this function, so no frame of a refusal holds the
+    file content (e.g. its credentials).
+
+    :param kCfg:
+        An absolute kubeconfig path.
+
+    :return:
+        The `server` of `_ReadCurrentCluster`, or `None`.
+    '''
+    current = _ReadCurrentCluster(kCfg)
+    if current is None:
+        return None
+    (_, _, _, cluster) = current
+    return cluster['server']
+
+
+def _FileDigest(path: Path) -> str | None:
+    '''
+    Hash the content of a file.
+
+    :param path:
+        The file.
+
+    :return:
+        The SHA-256 hex digest of the file content, or `None` when it cannot
+        be read.
+    '''
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _PinKubeCfg(kCfg: str, server: str, pinFile: Path) -> str | None:
+    '''
+    Write a kubeconfig that binds the runner to the current context of `kCfg`
+    and its cluster, `server`.
+
+    `client-go` (thus `oc` and `virtctl`) takes `current-context` and each
+    context and cluster, as a whole, from the first `KUBECONFIG` file that
+    sets them, and resolves a relative path against the dir. of the file
+    holding its stanza. With `KUBECONFIG=<pinFile>:<kCfg>`, the runner keeps
+    this context and cluster (its server and TLS settings) for every call,
+    even if `kCfg` changes, and still takes its user credentials, which
+    `pinFile` never holds, from `kCfg`. As `client-go` skips a missing
+    `KUBECONFIG` file, a `pinFile` removed during the run would leave the
+    later calls to `kCfg` alone: keep its private dir. until the runner
+    exits.
+
+    :param kCfg:
+        An absolute kubeconfig path.
+    :param server:
+        The approved cluster server.
+    :param pinFile:
+        The file to create (mode `0600`), in a private dir.
+
+    :return:
+        The SHA-256 hex digest of the written content. `None`, with nothing
+        written, unless the current context of `kCfg` still names exactly
+        one context and cluster (`_ReadCurrentCluster`) whose `server` is
+        `server`; `None` also when writing fails (a partial `pinFile` is
+        left to the removal of its private dir.). Only the digest leaves
+        this function.
+    '''
+    current = _ReadCurrentCluster(kCfg)
+    if current is None:
+        return None
+    (contextName, context, clusterName, cluster) = current
+    if (cluster['server'] != server):
+        return None
+    cluster = dict(cluster)
+    caFile = cluster.get('certificate-authority')
+    if isinstance(caFile, str) and caFile and not os.path.isabs(caFile):
+        # As `ResolveLocalPaths`: rel. to the dir. of `kCfg`, lexically.
+        cluster['certificate-authority'] = os.path.normpath(
+            os.path.join(os.path.dirname(kCfg), caFile)
+        )
+    try:
+        pinText = yaml.safe_dump({
+            'apiVersion': 'v1',
+            'kind': 'Config',
+            'current-context': contextName,
+            'contexts': [{'name': contextName, 'context': context}],
+            'clusters': [{'name': clusterName, 'cluster': cluster}],
+        }, sort_keys=False)
+        pinFile.touch(mode=0o600, exist_ok=False)
+        pinFile.write_text(pinText, encoding='utf-8')
+    except (OSError, yaml.YAMLError):
+        return None
+    return hashlib.sha256(pinText.encode('utf-8')).hexdigest()
 
 
 def _KubeServer(kCfg: Any) -> str:
@@ -523,14 +618,18 @@ class BSODdet:
             one absolute path of a regular kubeconfig file, which names
             exactly one such context and cluster (checked after the
             checks above, just before the `artRoot` is listed and the
-            runner starts).
+            runner starts), and which still does when it is pinned
+            (`_PinKubeCfg`) into a private dir.
         There is no fallback to `Watch`.
 
         The runner gets the inherited environment without any `BSOD_*`,
         bash startup and `_BD__RUNNER_KUBE_ENV_DROP` Env. Var., then
         `bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
         `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__EVIDENCE__DIR` (the resolved
-        `artRoot`) and `KUBECONFIG` (the `kCfg` checked above).
+        `artRoot`) and `KUBECONFIG`: `<pinFile>:<kCfg>`, where `pinFile`
+        (`_PinKubeCfg`) binds every call of the run to the checked context
+        and cluster, and `kCfg` provides the user credentials. The private
+        dir. of `pinFile` is removed once the runner exits.
 
         See `docs/guide--BSODdet.md` for prerequisites, side effects and
         artifacts.
@@ -553,10 +652,10 @@ class BSODdet:
                             (see `_RunnerOutcome`): only `capture` and
                             `noCrash` are verified results of a watch.
                             It is `failure` (and a warning is logged)
-                            when the current context of `kCfg` no longer
-                            targets the approved cluster after the run:
-                            the runner reads `kCfg` for each call, so use
-                            a kubeconfig nothing changes during a watch.
+                            when `pinFile` changed during the run, or the
+                            current context of `kCfg` no longer targets
+                            the approved cluster after it: use a
+                            kubeconfig nothing changes during a watch.
 
         :raises RunnerWatchRefused:
             A check above failed.
@@ -640,7 +739,6 @@ class BSODdet:
                 detCfg.timeout.armed
             ),
             'BSOD_DET__EVIDENCE__DIR': str(artRoot),
-            'KUBECONFIG': kCfg,
         })
         try:
             prevEntries = {entry.name for entry in artRoot.iterdir()}
@@ -648,15 +746,47 @@ class BSODdet:
             raise RunnerWatchRefused(
                 f'Unreadable artifact root `{artRoot}`: {err!r}.'
             ) from err
-        result = CmdExec().Run(
-            [str(runnerScr), *_BD__RUNNER_ARGS],
-            warnOnFail=False,
-            spPars={'env': runnerEnv},
-        )
-        logs.info(
-            f'The BSOD Detector runner exited ({result.exitStat}), see '
-            f'`{artRoot}`.'
-        )
+        # Bind every call of the run to the checked context and cluster.
+        try:
+            pinDir = Path(tempfile.mkdtemp(prefix='bsodDet-kubeconfig-'))
+        except OSError as err:
+            raise RunnerWatchRefused(
+                f'Cannot create a private kubeconfig dir.: {err!r}.'
+            ) from err
+        try:
+            pinFile = pinDir / 'kubeconfig'
+            if (os.pathsep in str(pinFile)):
+                raise RunnerWatchRefused(
+                    f'The private kubeconfig path `{pinFile}` cannot be '
+                    f'listed in `KUBECONFIG` (it holds `{os.pathsep}`): set '
+                    '`TMPDIR` to a dir. without it.'
+                )
+            pinDigest = _PinKubeCfg(kCfg, approvedServer, pinFile)
+            if pinDigest is None:
+                raise RunnerWatchRefused(
+                    'Cannot bind the runner to the approved cluster: the '
+                    f'current context of the kubeconfig `{kCfg}` changed '
+                    'or cannot be pinned.'
+                )
+            runnerEnv['KUBECONFIG'] = f'{pinFile}{os.pathsep}{kCfg}'
+            result = CmdExec().Run(
+                [str(runnerScr), *_BD__RUNNER_ARGS],
+                warnOnFail=False,
+                spPars={'env': runnerEnv},
+            )
+            logs.info(
+                f'The BSOD Detector runner exited ({result.exitStat}), see '
+                f'`{artRoot}`.'
+            )
+            isPinned = (_FileDigest(pinFile) == pinDigest)
+        finally:
+            shutil.rmtree(pinDir, ignore_errors=True)
+        if not isPinned:
+            logs.warning(
+                'The private kubeconfig that bound the runner to the '
+                'approved cluster changed during the run: its outcome is '
+                'not verified.'
+            )
 
         # This run's dir. is the one new run dir. in `artRoot`.
         try:
@@ -675,8 +805,9 @@ class BSODdet:
             (None, None) if (outDir is None) else _ReadSummary(outDir)
         )
         isReady = (outDir is not None) and _ReadReady(outDir, runID)
-        # The runner read `kCfg` for each call: a changed cluster makes
-        #   any outcome unverified.
+        # Conservative: the pin bound the cluster, but a `kCfg` whose current
+        #   cluster changed during the watch was not left alone as required
+        #   (the runner read its user entry for each call).
         try:
             isSameCluster = (_KubeServer(kCfg) == approvedServer)
         except RunnerWatchRefused:
@@ -690,7 +821,7 @@ class BSODdet:
         outcome = _RunnerOutcome(
             result.exitStat, isReady, summary, (fxtCfg.ns, vmName, runID),
             runnerEnv['BSOD_DET__ARMED__TIMEOUT'],
-        ) if isSameCluster else 'failure'
+        ) if (isPinned and isSameCluster) else 'failure'
 
         return NamedDict(
             result=result,

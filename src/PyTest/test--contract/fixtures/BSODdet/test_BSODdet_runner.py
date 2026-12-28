@@ -23,12 +23,14 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest import mock
 
 import pytest
+import yaml
 
 from fixtures import BSODdet
 from libs.CustomTypes import NamedDict
@@ -117,12 +119,14 @@ class RunnerStandIn:
     Each call records its arguments and plays the next queued outcome: an
     exception to raise, or `(exitStat, evidence)`. `evidence(evidenceDir)`,
     unless `None`, writes the fabricated evidence of a runner run into the
-    `BSOD_DET__EVIDENCE__DIR` of the call. It starts nothing.
+    `BSOD_DET__EVIDENCE__DIR` of the call. `onCall(env)`, unless `None`,
+    runs first, e.g. to inspect the files of the call. It starts nothing.
     '''
 
     def __init__(self) -> None:
         self.calls = []
         self.outcomes = []
+        self.onCall = None
 
     def Play(self, *outcomes: tuple[int, Evidence | None] | Exception) -> None:
         self.outcomes.extend(outcomes)
@@ -133,6 +137,7 @@ class RunnerStandIn:
         **kwargs: Any,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append((list(command), kwargs))
+        if (self.onCall is not None): self.onCall(kwargs['env'])
         if not self.outcomes: pytest.fail('Unexpected runner call.')
         outcome = self.outcomes.pop(0)
         if isinstance(outcome, Exception): raise outcome
@@ -276,8 +281,11 @@ def test_WatchByRunner_DispatchesTheInstalledRunnerWithOnlyItsSettings(
     # No inherited cluster fallback.
     assert ([name for name in BSODdet._BD__RUNNER_KUBE_ENV_DROP
              if name in env] == [])
-    # Exactly the kubeconfig whose cluster was checked.
-    assert (env['KUBECONFIG'] == install.kCfg)
+    # The private pin of the checked context and cluster, then the
+    #   kubeconfig whose cluster was checked (for the user credentials).
+    [pinFile, kCfg] = env['KUBECONFIG'].split(os.pathsep)
+    assert ((Path(pinFile).name, kCfg) == ('kubeconfig', install.kCfg))
+    assert not Path(pinFile).parent.exists()
     assert (dict(os.environ) == environ)
     assert ((run.result.exitStat, run.runID, run.outDir) ==
             (1, RUN_ID, install.artRoot / RUN_ID))
@@ -638,15 +646,21 @@ def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
 ) -> None:
     deadlineEvidence = WriteOutcome(True, False, DEADLINE_ERR)
 
-    def SwitchCluster(evidenceDir: Path) -> None:
+    pinned = []
+
+    def SwitchCluster(env: dict[str, str]) -> None:
         '''E.g. an `oc login` to another cluster during the watch.'''
-        deadlineEvidence(evidenceDir)
         Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
             SERVER, 'https://api.other.example:6443',
         ), encoding='utf-8')
+        # The first `KUBECONFIG` file still pins the approved cluster.
+        pinned.append(Pinned(env))
 
-    runnerStandIn.Play((1, SwitchCluster))
+    runnerStandIn.onCall = SwitchCluster
+    runnerStandIn.Play((1, deadlineEvidence))
     run = WatchByRunner(fxtBSODdet, install)
+    assert ([pin['clusters'][0]['cluster']['server'] for pin in pinned] ==
+            [SERVER])
     # The evidence alone would be `noCrash`; the cluster changed under it.
     assert ((run.runID, run.isReady, run.outcome) == (RUN_ID, True, 'failure'))
     assert ([record.getMessage() for record in caplog.records
@@ -654,6 +668,116 @@ def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
         f'The current context of the kubeconfig `{install.kCfg}` no longer '
         'targets the approved cluster after the runner exited: its outcome '
         'is not verified.'
+    )])
+
+
+def PinFile(env: dict[str, str]) -> Path:
+    '''The private kubeconfig of a call, first in its `KUBECONFIG`.'''
+    return Path(env['KUBECONFIG'].split(os.pathsep)[0])
+
+
+def Pinned(env: dict[str, str]) -> dict[str, Any]:
+    '''The parsed private kubeconfig of a call.'''
+    return yaml.safe_load(PinFile(env).read_text(encoding='utf-8'))
+
+
+@parametrizeFxt
+@pytest.mark.parametrize(('caFile', 'pinnedCaFile'), [
+    pytest.param(None, None, id='noFile'),
+    # A rel. path is made absolute against the dir. of `kCfg`.
+    pytest.param(
+        'ca.crt', lambda kCfg: str(kCfg.with_name('ca.crt')), id='relative',
+    ),
+    pytest.param(
+        '../pki/ca.crt',
+        lambda kCfg: str(kCfg.parent.parent.joinpath('pki', 'ca.crt')),
+        id='relativeUp',
+    ),
+    pytest.param(
+        '/synthetic/pki/ca.crt', lambda kCfg: '/synthetic/pki/ca.crt',
+        id='absolute',
+    ),
+])
+def test_WatchByRunner_PinsTheCheckedContextAndClusterForTheRun(
+    runnerStandIn: RunnerStandIn,
+    fxtBSODdet: BSODdet.FxtObjBSODdet,
+    install: SimpleNamespace,
+    caFile: str | None,
+    pinnedCaFile: Callable[[Path], str] | None,
+) -> None:
+    kubeconfigText = KUBECONFIG_TEXT.replace(
+        'user: {}', f'user: {{token: {SECRET}}}',
+    )
+    if (caFile is not None):
+        kubeconfigText = kubeconfigText.replace(
+            f"server: '{SERVER}'", f"server: '{SERVER}', "
+            f'certificate-authority: {caFile}',
+        )
+    Path(install.kCfg).write_text(kubeconfigText, encoding='utf-8')
+    seen = []
+
+    def Inspect(env: dict[str, str]) -> None:
+        pinFile = PinFile(env)
+        seen.append((
+            pinFile,
+            stat.S_IMODE(pinFile.parent.stat().st_mode),
+            stat.S_IMODE(pinFile.stat().st_mode),
+            pinFile.read_text(encoding='utf-8'),
+            Pinned(env),
+        ))
+
+    runnerStandIn.onCall = Inspect
+    runnerStandIn.Play((1, WriteOutcome(True, False, DEADLINE_ERR)))
+    run = WatchByRunner(fxtBSODdet, install)
+    [(pinFile, dirMode, fileMode, pinText, pinned)] = seen
+    assert ((dirMode, fileMode) == (0o700, 0o600))
+    # No user entry, so no client credential: the runner takes those from
+    #   `kCfg`.
+    assert (SECRET not in pinText)
+    cluster = {'server': SERVER}
+    if (pinnedCaFile is not None):
+        cluster['certificate-authority'] = pinnedCaFile(Path(install.kCfg))
+    assert (pinned == {
+        'apiVersion': 'v1',
+        'kind': 'Config',
+        'current-context': 'synthetic-ctx',
+        'contexts': [{'name': 'synthetic-ctx', 'context': {
+            'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
+        }}],
+        'clusters': [{'name': 'synthetic-cluster', 'cluster': cluster}],
+    })
+    assert (run.outcome == 'noCrash')
+    # The private dir. is removed once the runner exited.
+    assert not pinFile.parent.exists()
+
+
+@parametrizeFxt
+@pytest.mark.parametrize('tamper', [
+    pytest.param('remove', id='removed'),
+    pytest.param('rewrite', id='rewritten'),
+])
+def test_WatchByRunner_FailsARunWhosePinChangedDuringIt(
+    runnerStandIn: RunnerStandIn,
+    fxtBSODdet: BSODdet.FxtObjBSODdet,
+    install: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    tamper: str,
+) -> None:
+    def Tamper(env: dict[str, str]) -> None:
+        pinFile = PinFile(env)
+        if (tamper == 'remove'): pinFile.unlink()
+        else: pinFile.write_text(KUBECONFIG_TEXT.replace(
+            SERVER, 'https://api.other.example:6443',
+        ), encoding='utf-8')
+
+    runnerStandIn.onCall = Tamper
+    runnerStandIn.Play((1, WriteOutcome(True, False, DEADLINE_ERR)))
+    run = WatchByRunner(fxtBSODdet, install)
+    assert ((run.isReady, run.outcome) == (True, 'failure'))
+    assert ([record.getMessage() for record in caplog.records
+             if (record.levelname == 'WARNING')] == [(
+        'The private kubeconfig that bound the runner to the approved '
+        'cluster changed during the run: its outcome is not verified.'
     )])
 
 
