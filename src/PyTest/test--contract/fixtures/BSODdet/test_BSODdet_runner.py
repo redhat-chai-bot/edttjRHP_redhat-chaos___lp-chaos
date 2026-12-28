@@ -9,9 +9,11 @@ request #24 (commit `fbb53b7`); it is never run. Only the process boundary is
 replaced: `subprocess.run`, as `libs.Utils.CmdExec` looks it up, is an inert
 stand-in that records the call and writes fabricated evidence, if any, into a
 runner-style run dir. The process start functions of `subprocess` and `os`
-fail the test (`processGuard` of `conftest.py`). They also check the gate of
-the explicitly selected
-live test, `test--suites/ts--bsod/test_BSODdetRunner.py`, with stand-ins.
+fail the test (`processGuard` of `conftest.py`). A synthetic kubeconfig (no
+credentials) names the cluster the approval is checked against, and
+fabricated runner evidence drives the outcome classification. They also
+check the gate and the verdict of the explicitly selected live test,
+`test--suites/ts--bsod/test_BSODdetRunner.py`, with stand-ins.
 No runner, watcher, network, cluster or VM is used, and nothing is crashed.
 '''
 from collections.abc import Callable
@@ -44,6 +46,22 @@ KCFG = '/synthetic/kubeconfig'
 RUN_ID = '20261225T000000Z-watch-4242-17'
 EARLIER_RUN_ID = '20261224T000000Z-watch-7-1'
 EVIDENCE = '/synthetic/evidence'
+SERVER = 'https://api.synthetic.example:6443'
+# A synthetic kubeconfig: no credentials, never used to reach a cluster.
+KUBECONFIG_TEXT = '''\
+apiVersion: v1
+kind: Config
+current-context: synthetic-ctx
+contexts:
+- name: synthetic-ctx
+  context: {cluster: synthetic-cluster, user: synthetic-user}
+clusters:
+- name: synthetic-cluster
+  cluster: {server: 'https://api.synthetic.example:6443'}
+users:
+- name: synthetic-user
+  user: {}
+'''
 # Lines of the passive runner (Tools pull request #24, commit `fbb53b7`):
 #   never run.
 RUNNER_EXCERPT_LINES = (
@@ -146,8 +164,10 @@ def Install(
 ) -> SimpleNamespace:
     '''
     A synthetic detector install with the inert runner excerpt (mode 0755),
-    an empty artifact root, the opt-in for `NS/VM_NAME`, and inherited
-    detector and bash startup settings that must not reach the runner.
+    an empty artifact root, a synthetic kubeconfig (`kCfg`) whose current
+    context targets `SERVER`, the opt-in for `NS/VM_NAME` and the approval
+    of `SERVER`, and inherited detector, bash startup and cluster fallback
+    settings that must not reach the runner.
     '''
     tmpPath = tmp_path.resolve()
     bsodDet = tmpPath / 'bsodDet'
@@ -157,15 +177,23 @@ def Install(
     runner.chmod(0o755)
     artRoot = tmpPath / 'evidence'
     artRoot.mkdir()
+    kCfg = tmpPath / 'kubeconfig'
+    kCfg.write_text(KUBECONFIG_TEXT, encoding='utf-8')
     monkeypatch.setenv(BSODdet._BD__RUNNER_OPT_IN_ENV, f'{NS}/{VM_NAME}')
+    monkeypatch.setenv(BSODdet._BD__RUNNER_CLUSTER_OPT_IN_ENV, SERVER)
     for (name, value) in (
         ('BSOD_DET__VALIDATE__CRASH_SETTINGS', '/inherited/validator.ps1'),
         ('BSOD_DET__EVIDENCE__MIN_FREE_GIB', '0'),
         ('BSOD_DET__ARMED__TIMEOUT', '1'),
         ('BASH_ENV', '/inherited/startup.sh'),
+        ('KUBERNETES_SERVICE_HOST', 'inherited.synthetic.example'),
+        ('KUBERNETES_SERVICE_PORT', '443'),
+        ('KUBERNETES_MASTER', 'https://inherited.synthetic.example'),
     ):
         monkeypatch.setenv(name, value)
-    return SimpleNamespace(bsodDet=bsodDet, runner=runner, artRoot=artRoot)
+    return SimpleNamespace(
+        bsodDet=bsodDet, runner=runner, artRoot=artRoot, kCfg=str(kCfg),
+    )
 
 
 def WatchByRunner(
@@ -176,6 +204,7 @@ def WatchByRunner(
     '''Call `WatchByRunner` with the `install` and the extra overrides.'''
     return fxtBSODdet.bsodDet.WatchByRunner(
         VM_NAME,
+        kCfg=install.kCfg,
         fxtInf=NamedDict(
             rootPath=NamedDict(bsodDet=install.bsodDet),
             bsodDetCfg=NamedDict(artRoot=install.artRoot, **bsodDetCfg),
@@ -244,13 +273,19 @@ def test_WatchByRunner_DispatchesTheInstalledRunnerWithOnlyItsSettings(
         'BSOD_DET__SNAPSHOT__CLASS': 'synthetic-snapclass',
     })
     assert ('BASH_ENV' not in env)
-    assert (env['KUBECONFIG'] == KCFG)
+    # No inherited cluster fallback.
+    assert ([name for name in BSODdet._BD__RUNNER_KUBE_ENV_DROP
+             if name in env] == [])
+    # Exactly the kubeconfig whose cluster was checked.
+    assert (env['KUBECONFIG'] == install.kCfg)
     assert (dict(os.environ) == environ)
     assert ((run.result.exitStat, run.runID, run.outDir) ==
             (1, RUN_ID, install.artRoot / RUN_ID))
     assert (run.summary == {'ok': False, 'mode': 'natural-rhov',
                             'runId': RUN_ID})
     assert (run.summaryErr is None)
+    # No ready file and a summary without its target: not verified.
+    assert ((run.isReady, run.outcome) == (False, 'failure'))
 
 
 def DropOptIn(
@@ -286,6 +321,56 @@ def LinkTheArtRoot(
     install.artRoot = link
 
 
+def DropClusterApproval(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(BSODdet._BD__RUNNER_CLUSTER_OPT_IN_ENV)
+
+
+def ApproveAnotherCluster(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        BSODdet._BD__RUNNER_CLUSTER_OPT_IN_ENV,
+        'https://api.other.example:6443',
+    )
+
+
+def RemoveTheKubeconfig(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path(install.kCfg).unlink()
+
+
+def DuplicateTheCurrentContext(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
+        'clusters:\n',
+        '- name: synthetic-ctx\n  context: {cluster: other-cluster}\n'
+        'clusters:\n',
+    ), encoding='utf-8')
+
+
+def ListTwoKubeconfigs(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    install.kCfg = f'{install.kCfg}{os.pathsep}{install.kCfg}'
+
+
+def UseARelativeKubeconfig(
+    install: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(Path(install.kCfg).parent)
+    install.kCfg = Path(install.kCfg).name
+
+
 def KeepOnlyTheWatcher(
     install: SimpleNamespace,
     monkeypatch: pytest.MonkeyPatch,
@@ -295,16 +380,46 @@ def KeepOnlyTheWatcher(
     install.runner.rename(watcher)
 
 
+NO_RUNNER = 'No compatible executable passive runner at '
+NO_SERVER = 'names no single cluster server for its current context'
+NO_PATH = 'The `kCfg` must be one absolute kubeconfig path: '
+
+
 @parametrizeFxt
-@pytest.mark.parametrize(('prepare', 'bsodDetCfg'), [
-    pytest.param(DropOptIn, {}, id='noOptIn'),
-    pytest.param(InstallOtherRunner, {}, id='otherRunner'),
-    pytest.param(MakeRunnerNotExecutable, {}, id='notExecutable'),
+@pytest.mark.parametrize(('prepare', 'bsodDetCfg', 'message'), [
+    pytest.param(DropOptIn, {}, 'must be exactly', id='noOptIn'),
+    pytest.param(InstallOtherRunner, {}, NO_RUNNER, id='otherRunner'),
+    pytest.param(
+        MakeRunnerNotExecutable, {}, NO_RUNNER, id='notExecutable',
+    ),
     # The runner refuses a symbolic link as its evidence dir.
-    pytest.param(LinkTheArtRoot, {}, id='artRootSymlink'),
+    pytest.param(
+        LinkTheArtRoot, {}, 'Not an existing, non-symlink',
+        id='artRootSymlink',
+    ),
     # The watcher alone is no fallback.
-    pytest.param(KeepOnlyTheWatcher, {}, id='watcherOnly'),
-    pytest.param(None, {'watchOpts': ['--interval', '10']}, id='watchOpts'),
+    pytest.param(KeepOnlyTheWatcher, {}, NO_RUNNER, id='watcherOnly'),
+    pytest.param(
+        None, {'watchOpts': ['--interval', '10']}, 'no watcher option',
+        id='watchOpts',
+    ),
+    # The cluster the runner reaches must be the approved one.
+    pytest.param(
+        DropClusterApproval, {}, 'must name the approved cluster',
+        id='noClusterApproval',
+    ),
+    pytest.param(
+        ApproveAnotherCluster, {}, 'does not target the approved cluster',
+        id='otherCluster',
+    ),
+    pytest.param(RemoveTheKubeconfig, {}, NO_SERVER, id='noKubeconfig'),
+    pytest.param(
+        DuplicateTheCurrentContext, {}, NO_SERVER, id='ambiguousContext',
+    ),
+    pytest.param(ListTwoKubeconfigs, {}, NO_PATH, id='kubeconfigList'),
+    pytest.param(
+        UseARelativeKubeconfig, {}, NO_PATH, id='relativeKubeconfig',
+    ),
 ])
 def test_WatchByRunner_RefusesBeforeAnyStart(
     runnerStandIn: RunnerStandIn,
@@ -313,9 +428,10 @@ def test_WatchByRunner_RefusesBeforeAnyStart(
     monkeypatch: pytest.MonkeyPatch,
     prepare: Callable[[SimpleNamespace, pytest.MonkeyPatch], None] | None,
     bsodDetCfg: dict[str, Any],
+    message: str,
 ) -> None:
     if (prepare is not None): prepare(install, monkeypatch)
-    with pytest.raises(BSODdet.RunnerWatchRefused):
+    with pytest.raises(BSODdet.RunnerWatchRefused, match=re.escape(message)):
         WatchByRunner(fxtBSODdet, install, **bsodDetCfg)
     assert (runnerStandIn.calls == [])
     assert (list(install.artRoot.iterdir()) == [])
@@ -334,6 +450,7 @@ def test_WatchByRunner_AcceptsTheInstalledRunner(
     runnerStandIn.Play((1, None))
     run = fxtBSODdet.bsodDet.WatchByRunner(
         VM_NAME,
+        kCfg=install.kCfg,
         fxtInf=NamedDict(bsodDetCfg=NamedDict(artRoot=install.artRoot)),
     )
     # Its install check passed: the call reached the process boundary.
@@ -341,6 +458,203 @@ def test_WatchByRunner_AcceptsTheInstalledRunner(
     assert (command == [str(bsodDet.resolve() / BSODdet._BD__RUNNER_SCR),
                         '--mode', 'watch'])
     assert ((run.runID, run.summary) == (None, None))
+
+
+SECRET = 'synthetic-secret-token'
+
+
+@parametrizeFxt
+@pytest.mark.parametrize('kubeconfigText', [
+    pytest.param(
+        KUBECONFIG_TEXT.replace(SERVER, 'https://api.other.example:6443')
+        .replace('user: {}', f'user: {{token: {SECRET}}}'),
+        id='otherCluster',
+    ),
+    pytest.param(f'current-context: [\n  token: {SECRET}\n', id='notYAML'),
+])
+def test_WatchByRunner_RefusesWithoutShowingTheKubeconfig(
+    runnerStandIn: RunnerStandIn,
+    fxtBSODdet: BSODdet.FxtObjBSODdet,
+    install: SimpleNamespace,
+    kubeconfigText: str,
+) -> None:
+    Path(install.kCfg).write_text(kubeconfigText, encoding='utf-8')
+    with pytest.raises(BSODdet.RunnerWatchRefused) as raised:
+        WatchByRunner(fxtBSODdet, install)
+    # Neither file content nor a server URL is shown, nor any error chained.
+    assert ([text for text in (
+        SECRET, 'api.synthetic.example', 'api.other.example',
+    ) if text in str(raised.value)] == [])
+    assert ((raised.value.__cause__, raised.value.__context__) == (None, None))
+    # No Fixture frame of the refusal holds it either (e.g. `pytest -l`).
+    assert ([
+        name for entry in raised.traceback
+        if (Path(str(entry.path)).name == 'BSODdet.py')
+        for (name, value) in entry.frame.f_locals.items()
+        if (SECRET in repr(value))
+    ] == [])
+    assert (runnerStandIn.calls == [])
+
+
+DEADLINE_ERR = {
+    'stage': 'detection',
+    'error': 'armed observation phase exceeded 3600s without a crash',
+    'at': '2026-12-25T01:00:00Z',
+}
+ARMING_ERR = {
+    'stage': 'preflight',
+    'error': 'bridge--host-guest.py ping failed before arming',
+    'at': '2026-12-25T00:01:00Z',
+}
+
+
+def WriteOutcome(
+    isReady: bool,
+    ok: bool | None,
+    *stageErrors: dict[str, str],
+    runId: str = RUN_ID,
+    raw: bytes | None = None,
+) -> Evidence:
+    '''
+    Evidence: a runner-style run dir. with the watcher's ready file, if
+    `isReady`, and its summary (of the run `runId`), unless `ok` is `None`,
+    or the `raw` summary bytes.
+    '''
+    def Write(evidenceDir: Path) -> None:
+        outDir = evidenceDir / RUN_ID
+        outDir.mkdir()
+        if isReady:
+            (outDir / 'watcher-ready').write_text(
+                f'{RUN_ID}\n', encoding='utf-8',
+            )
+        summaryFile = outDir / 'evidence-summary.json'
+        if (raw is not None):
+            summaryFile.write_bytes(raw)
+        elif (ok is not None):
+            summaryFile.write_text(json.dumps({
+                'ok': ok, 'mode': 'natural-rhov', 'vm': VM_NAME,
+                'namespace': NS, 'runId': runId, 'artifacts': [],
+                'stageErrors': list(stageErrors), 'invalidArtifacts': [],
+                'missingRequiredArtifactTypes': [],
+            }), encoding='utf-8')
+    return Write
+
+
+@parametrizeFxt
+@pytest.mark.parametrize(
+    ('exitStat', 'evidence', 'armed', 'isReady', 'outcome'), [
+        pytest.param(
+            0, WriteOutcome(True, True), None, True, 'capture', id='capture',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False, DEADLINE_ERR), None, True, 'noCrash',
+            id='noCrashDeadline',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False, {
+                **DEADLINE_ERR,
+                'error': (
+                    'armed observation phase exceeded 900s without a crash'
+                ),
+            }), '900', True, 'noCrash', id='noCrashConfiguredDeadline',
+        ),
+        pytest.param(
+            1, WriteOutcome(False, False, ARMING_ERR), None, False,
+            'startupFailure', id='armingFailure',
+        ),
+        # Fail closed: no positive evidence of a verified outcome.
+        pytest.param(2, None, None, False, 'failure', id='noRunDir'),
+        # E.g. a runner preflight failure or readiness timeout.
+        pytest.param(
+            1, WriteOutcome(False, None), None, False, 'failure',
+            id='noSummary',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, None, raw=b'{"ok": fal'), None, True,
+            'failure', id='invalidSummary',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False, DEADLINE_ERR, runId=EARLIER_RUN_ID),
+            None, True, 'failure', id='otherRunSummary',
+        ),
+        pytest.param(
+            1, WriteOutcome(False, False, DEADLINE_ERR), None, False,
+            'failure', id='deadlineWithoutReadyFile',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False, DEADLINE_ERR), '900', True,
+            'failure', id='otherDeadline',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False), None, True, 'failure',
+            id='genericNonZero',
+        ),
+        pytest.param(
+            1, WriteOutcome(True, False, {
+                'stage': 'detection',
+                'error': 'ambiguous or unavailable crash evidence',
+            }), None, True, 'failure', id='ambiguousEvidence',
+        ),
+        pytest.param(
+            143, WriteOutcome(True, False, {
+                'stage': 'interrupted',
+                'error': 'received signal; exiting with status 143',
+            }), None, True, 'failure', id='interrupted',
+        ),
+        pytest.param(
+            0, WriteOutcome(False, True), None, False, 'failure',
+            id='captureWithoutReadyFile',
+        ),
+    ],
+)
+def test_WatchByRunner_ClassifiesOnlyVerifiedOutcomes(
+    runnerStandIn: RunnerStandIn,
+    fxtBSODdet: BSODdet.FxtObjBSODdet,
+    install: SimpleNamespace,
+    exitStat: int,
+    evidence: Evidence | None,
+    armed: str | None,
+    isReady: bool,
+    outcome: str,
+) -> None:
+    runnerStandIn.Play((exitStat, evidence))
+    run = WatchByRunner(
+        fxtBSODdet, install,
+        bsodDetEnv=({} if (armed is None) else
+                    {'BSOD_DET__ARMED__TIMEOUT': armed}),
+    )
+    [(_, kwargs)] = runnerStandIn.calls
+    # The inherited deadline (`1`) never applies.
+    assert (kwargs['env']['BSOD_DET__ARMED__TIMEOUT'] == (armed or '3600'))
+    assert ((run.isReady, run.outcome) == (isReady, outcome))
+
+
+@parametrizeFxt
+def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
+    runnerStandIn: RunnerStandIn,
+    fxtBSODdet: BSODdet.FxtObjBSODdet,
+    install: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    deadlineEvidence = WriteOutcome(True, False, DEADLINE_ERR)
+
+    def SwitchCluster(evidenceDir: Path) -> None:
+        '''E.g. an `oc login` to another cluster during the watch.'''
+        deadlineEvidence(evidenceDir)
+        Path(install.kCfg).write_text(KUBECONFIG_TEXT.replace(
+            SERVER, 'https://api.other.example:6443',
+        ), encoding='utf-8')
+
+    runnerStandIn.Play((1, SwitchCluster))
+    run = WatchByRunner(fxtBSODdet, install)
+    # The evidence alone would be `noCrash`; the cluster changed under it.
+    assert ((run.runID, run.isReady, run.outcome) == (RUN_ID, True, 'failure'))
+    assert ([record.getMessage() for record in caplog.records
+             if (record.levelname == 'WARNING')] == [(
+        f'The current context of the kubeconfig `{install.kCfg}` no longer '
+        'targets the approved cluster after the runner exited: its outcome '
+        'is not verified.'
+    )])
 
 
 def Environ() -> dict[str, str]:
@@ -454,39 +768,25 @@ def test_RunnerTarget_ReturnsTheNamedTarget(
             (NS, VM_NAME, Path(EVIDENCE)))
 
 
-def Run(
-    exitStat: int,
-    summary: dict[str, Any] | None,
-    summaryErr: Exception | None = None,
-    runID: str | None = RUN_ID,
-) -> SimpleNamespace:
-    '''A synthetic `WatchByRunner` result.'''
+def Run(outcome: object, exitStat: int = 1) -> SimpleNamespace:
+    '''A synthetic `WatchByRunner` result with this `outcome`.'''
     return SimpleNamespace(
-        result=SimpleNamespace(exitStat=exitStat, stderr='synthetic stderr'),
-        runID=runID,
-        outDir=(None if (runID is None) else (Path(EVIDENCE) / runID)),
-        summary=summary,
-        summaryErr=summaryErr,
+        result=SimpleNamespace(
+            exitStat=exitStat, stderr='synthetic stderr',
+        ),
+        runID=RUN_ID,
+        outDir=(Path(EVIDENCE) / RUN_ID),
+        outcome=outcome,
     )
 
 
+# The live test passes only the verified outcomes the Fixture classifies.
 @pytest.mark.parametrize(('run', 'isPassed'), [
-    pytest.param(Run(0, {'ok': True, 'runId': RUN_ID}), True, id='capture'),
-    pytest.param(Run(1, {'ok': False, 'runId': RUN_ID}), True, id='noCrash'),
-    pytest.param(Run(2, None, runID=None), False, id='noRunDir'),
-    pytest.param(Run(1, None), False, id='noSummary'),
-    pytest.param(
-        Run(1, {'ok': True, 'runId': RUN_ID}), False, id='okWithoutPass',
-    ),
-    pytest.param(
-        Run(0, {'ok': False, 'runId': RUN_ID}), False, id='passWithoutOk',
-    ),
-    pytest.param(
-        Run(1, {'ok': False, 'runId': 'other-run'}), False, id='otherRunID',
-    ),
-    pytest.param(
-        Run(1, None, ValueError('synthetic')), False, id='summaryErr',
-    ),
+    pytest.param(Run('capture', 0), True, id='capture'),
+    pytest.param(Run('noCrash'), True, id='noCrash'),
+    pytest.param(Run('startupFailure'), False, id='startupFailure'),
+    pytest.param(Run('failure'), False, id='failure'),
+    pytest.param(Run(None), False, id='noOutcome'),
 ])
 def test_LiveRunnerTest_DispatchesOnlyTheRunner(
     liveTest: ModuleType,

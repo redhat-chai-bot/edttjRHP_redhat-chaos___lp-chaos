@@ -2,11 +2,14 @@
 Opt-in passive BSOD Detector pipeline runner watch of one authorized VM.
 
 Run it only on an authorized, disposable CUT, after reviewing the runner side
-effects in `docs/guide--BSODdet.md`: select exactly its marker and name the
-disposable test VM twice, as the target and as the `fxtBSODdet` opt-in, and
-its persistent evidence dir. (absolute, not a symbolic link):
+effects in `docs/guide--BSODdet.md`: select exactly its marker, name the
+disposable test VM twice, as the target and as the `fxtBSODdet` opt-in, the
+API server of its cluster (exactly the `server` of the current context of
+the `KUBECONFIG` file) and its persistent evidence dir. (absolute, not a
+symbolic link):
     IENG_PYTEST____TS__BSOD____RUNNER_TARGET='<ns>/<vm>' \\
     IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET='<ns>/<vm>' \\
+    IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER='<API server URL>' \\
     BSOD_DET__EVIDENCE__MOUNT='<persistent evidence dir.>' \\
         python -m pytest -c pytest.ini test--suites/ -m bsod__runner
 
@@ -93,16 +96,14 @@ def test_WatchByRunner_ObservesTheAuthorizedVMPassively(
         fxtInf=NamedDict(bsodDetCfg=NamedDict(artRoot=artRoot)),
     )
     logs.info(
-        f'Runner exit {run.result.exitStat}, run `{run.runID}`, evidence '
-        f'`{run.outDir}`, summary ok: '
-        f'{None if (run.summary is None) else run.summary.get("ok")}.'
+        f'Runner exit {run.result.exitStat}, outcome `{run.outcome}`, run '
+        f'`{run.runID}`, evidence `{run.outDir}`.'
     )
-    # The runner reached this run's verdict: its preflight passed, and the
-    #   watcher armed and ended within its deadline.
-    assert (run.runID is not None), (run.result.stderr or '')[-4000:]
-    assert ((run.summaryErr, type(run.summary)) == (None, dict)), run.outDir
-    assert (run.summary.get('runId') == run.runID), run.outDir
-    # Exit status 0 only for a verified capture, which left the VM Stopped.
-    assert ((run.result.exitStat == 0) == (run.summary.get('ok') is True)), (
-        run.outDir
+    # Only this run's verified verdict passes: a capture, which left the VM
+    #   Stopped, or the end of the armed deadline without a capture
+    #   decision, after the watcher armed. A startup (preflight or arming)
+    #   failure, any other failure and any unverified result fail.
+    assert (run.outcome in ('capture', 'noCrash')), (
+        f'Runner outcome `{run.outcome}` (exit {run.result.exitStat}), see '
+        f'`{run.outDir}`: ' + (run.result.stderr or '')[-4000:]
     )

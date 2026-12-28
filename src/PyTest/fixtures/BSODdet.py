@@ -25,6 +25,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
+import yaml
 
 from fixtures.libs.CommonModel import LPQE__DEF__FXT_CFG
 from libs.CustomTypes import NamedDict
@@ -73,6 +74,12 @@ _BD__RUNNER_SCR = 'src/scripts/bsod-pipeline/bsod-runner.sh'
 _BD__RUNNER_ARGS = ('--mode', 'watch')
 # The operator's opt-in for `WatchByRunner`: exactly `<ns>/<vmName>`.
 _BD__RUNNER_OPT_IN_ENV = 'IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET'
+# The operator's approval of the cluster for `WatchByRunner`: exactly the API
+#   server URL of the cluster of the `kCfg` current context, which the runner
+#   reaches (it passes no `--context` or `--server`).
+_BD__RUNNER_CLUSTER_OPT_IN_ENV = (
+    'IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER'
+)
 # The runner settings `bsodDetEnv` may set: its documented optional ones.
 _BD__RUNNER_ENV_OPTS = (
     'BSOD_DET__ARMED__TIMEOUT', 'BSOD_DET__GUEST_FS__CTR_IMG',
@@ -84,6 +91,12 @@ _BD__RUNNER_ENV_OPTS = (
 #   could change its preflight or helpers) and bash startup settings.
 _BD__RUNNER_ENV_DROP_PFX = ('BSOD_', 'BASH_FUNC_')
 _BD__RUNNER_ENV_DROP = ('BASH_ENV', 'ENV', 'SHELLOPTS', 'BASHOPTS')
+# Inherited variables withheld from the runner that `oc` could fall back to
+#   for another cluster, should `kCfg` stop naming one: the in-cluster
+#   configuration and the legacy default server.
+_BD__RUNNER_KUBE_ENV_DROP = (
+    'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT', 'KUBERNETES_MASTER',
+)
 # Texts of the installed runner `WatchByRunner` relies on, as in
 #   RedHatQE/OpenShift-LP-QE--Tools pull request #24 (commit `fbb53b7`): its
 #   passive-only usage, the run dir. it creates and every setting passed.
@@ -98,6 +111,19 @@ _BD__RUNNER_CONTRACT = (
     )),
 )
 _BD__RUNNER_RUN_ID_RE = re.compile(r'[0-9]{8}T[0-9]{6}Z-watch-[0-9]+-[0-9]+')
+# The run evidence `WatchByRunner` classifies, as the runner and watcher of
+#   RedHatQE/OpenShift-LP-QE--Tools pull request #24 write it (commit
+#   `0ff4997`; the same runner, watcher and summary writer as in `fbb53b7`):
+#   once armed, the watcher writes the run ID and a newline to the ready file
+#   of the run dir. (never removed); its summary has this mode; when no
+#   capture decision completed before its armed deadline, it records exactly
+#   this `detection` stage error and exits 1, which the runner passes on;
+#   arming failures keep the `preflight` stage, without a ready file.
+_BD__RUNNER_READY_FILE = 'watcher-ready'
+_BD__RUNNER_SUMMARY_MODE = 'natural-rhov'
+_BD__RUNNER_NO_CRASH_ERR = (
+    'armed observation phase exceeded {armed}s without a crash'
+)
 # The runner requires Kubernetes DNS labels for the target.
 _BD__DNS_LABEL_RE = re.compile(r'[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?')
 
@@ -141,6 +167,189 @@ def _ReadSummary(outDir: Path) -> tuple[dict | None, Exception | None]:
             f'{summaryErr!r}.'
         )
     return (summary, summaryErr)
+
+
+def _ReadKubeServer(kCfg: str) -> str | None:
+    '''
+    Read the cluster server of the current context of a kubeconfig file.
+
+    Only the server leaves this function, so no frame of a refusal holds the
+    file content (e.g. its credentials).
+
+    :param kCfg:
+        An absolute kubeconfig path.
+
+    :return:
+        The non-empty `server` of the only cluster named by the only context
+        named `current-context`, or `None` when the file is not a regular,
+        readable kubeconfig file with exactly one such context and cluster.
+    '''
+    kubeFile = Path(kCfg)
+    try:
+        kubeCfg = (
+            yaml.safe_load(kubeFile.read_text(encoding='utf-8'))
+            if kubeFile.is_file() else None
+        )
+    except (OSError, RecursionError, ValueError, yaml.YAMLError):
+        # The error is not kept: it can quote the file.
+        kubeCfg = None
+
+    def Named(items: Any, name: Any, key: str) -> Any:
+        '''
+        The `key` value of the only `items` entry named `name` (a non-empty
+        `str`), or `None`.
+        '''
+        if not (isinstance(items, list) and isinstance(name, str) and name):
+            return None
+        found = [
+            item.get(key) for item in items
+            if isinstance(item, dict) and (item.get('name') == name)
+        ]
+        return found[0] if (len(found) == 1) else None
+
+    if not isinstance(kubeCfg, dict):
+        return None
+    context = Named(
+        kubeCfg.get('contexts'), kubeCfg.get('current-context'), 'context',
+    )
+    cluster = Named(
+        kubeCfg.get('clusters'),
+        context.get('cluster') if isinstance(context, dict) else None,
+        'cluster',
+    )
+    server = cluster.get('server') if isinstance(cluster, dict) else None
+    return server if (isinstance(server, str) and server) else None
+
+
+def _KubeServer(kCfg: Any) -> str:
+    '''
+    Resolve the cluster that `oc` reaches with `KUBECONFIG=<kCfg>` and
+    neither `--context` nor `--server`, as the runner calls it.
+
+    :param kCfg:
+        The `kCfg` the runner gets as `KUBECONFIG`.
+
+    :return:
+        The `server` of the cluster of the `current-context` of `kCfg`.
+
+    :raises RunnerWatchRefused:
+        The `kCfg` is not one absolute path, or not a regular, readable
+        kubeconfig file whose `current-context` names exactly one context,
+        whose cluster names exactly one cluster with a non-empty `server`
+        (`_ReadKubeServer`). The message holds no content of the file.
+    '''
+    if not (
+        isinstance(kCfg, str) and kCfg and (os.pathsep not in kCfg) and
+        Path(kCfg).is_absolute()
+    ):
+        raise RunnerWatchRefused(
+            f'The `kCfg` must be one absolute kubeconfig path: `{kCfg!r}`.'
+        )
+    server = _ReadKubeServer(kCfg)
+    if server is None:
+        raise RunnerWatchRefused(
+            f'The kubeconfig `{kCfg}` names no single cluster server for its '
+            'current context: it is unreadable, invalid or ambiguous.'
+        )
+    return server
+
+
+def _ReadReady(outDir: Path, runID: str) -> bool:
+    '''
+    Whether the watcher of a runner run armed.
+
+    :param outDir:
+        The run evidence dir.
+    :param runID:
+        The run ID.
+
+    :return:
+        Whether its `_BD__RUNNER_READY_FILE` is a regular file, not a symbolic
+        link, holding exactly the run ID and a newline.
+    '''
+    readyFile = outDir / _BD__RUNNER_READY_FILE
+    try:
+        return (
+            not readyFile.is_symlink() and readyFile.is_file() and
+            (readyFile.read_text(encoding='utf-8') == f'{runID}\n')
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _RunnerOutcome(
+    exitStat: int,
+    isReady: bool,
+    summary: dict | None,
+    target: tuple[str, str, str | None],
+    armed: str,
+) -> str:
+    '''
+    Classify a runner run from the evidence of the runner and watcher contract
+    (see `_BD__RUNNER_READY_FILE`), failing closed.
+
+    :param exitStat:
+        The runner exit status.
+    :param isReady:
+        Whether the watcher of this run armed (`_ReadReady`).
+    :param summary:
+        The parsed evidence summary of this run, or `None`.
+    :param target:
+        `(ns, vmName, runID)` of this run.
+    :param armed:
+        The armed deadline (sec.) the runner got.
+
+    :return:
+        `capture`, `noCrash` or `startupFailure` only for a summary of this
+        run (its mode, `namespace`, `vm` and `runId`) with a list of
+        `stageErrors` objects:
+          - capture:        exit status 0, armed, `ok` true and no stage
+                            error: a verified capture (the runner also
+                            checked that the VM is left Stopped).
+          - noCrash:        exit status 1, armed, `ok` false and exactly the
+                            `detection` stage error of the armed deadline
+                            `armed`: no capture decision completed before the
+                            deadline, the normal end of a watch. The contract
+                            does not tell a crash decided only at or after
+                            the deadline apart (the watcher then responds to
+                            nothing).
+          - startupFailure: non-zero exit status, not armed, `ok` false and
+                            only `preflight` stage errors: the watcher's
+                            arming checks failed.
+        Otherwise `failure`: e.g. no run dir., no or an unusable summary, a
+        failure that wrote no summary (such as a runner preflight failure, a
+        readiness timeout or an earlier watcher check) or inconsistent
+        evidence.
+    '''
+    (ns, vmName, runID) = target
+    if not (isinstance(summary, dict) and (runID is not None)):
+        return 'failure'
+    stageErrors = summary.get('stageErrors')
+    if not (
+        isinstance(stageErrors, list) and
+        all(isinstance(stageErr, dict) for stageErr in stageErrors) and (
+            (summary.get('mode'), summary.get('namespace'),
+             summary.get('vm'), summary.get('runId')) ==
+            (_BD__RUNNER_SUMMARY_MODE, ns, vmName, runID)
+        )
+    ):
+        return 'failure'
+    stages = [
+        (stageErr.get('stage'), stageErr.get('error'))
+        for stageErr in stageErrors
+    ]
+    isOk = summary.get('ok')
+    if isReady and (exitStat == 0) and (isOk is True) and not stages:
+        return 'capture'
+    if isReady and (exitStat == 1) and (isOk is False) and (stages == [(
+        'detection', _BD__RUNNER_NO_CRASH_ERR.format(armed=armed),
+    )]):
+        return 'noCrash'
+    if (not isReady) and (exitStat != 0) and (isOk is False) and stages and (
+        all((stage == 'preflight') for (stage, _) in stages)
+    ):
+        return 'startupFailure'
+    return 'failure'
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,12 +518,19 @@ class BSODdet:
             an existing, listable dir.
           - The `_BD__RUNNER_SCR` is an executable file holding every text
             of `_BD__RUNNER_CONTRACT`.
+          - The `_BD__RUNNER_CLUSTER_OPT_IN_ENV` Env. Var. is exactly the
+            `server` of the cluster of the `current-context` of `kCfg`,
+            one absolute path of a regular kubeconfig file, which names
+            exactly one such context and cluster (checked after the
+            checks above, just before the `artRoot` is listed and the
+            runner starts).
         There is no fallback to `Watch`.
 
-        The runner gets the inherited environment without any `BSOD_*` and
-        bash startup Env. Var., then `bsodDetEnv`, `BSOD_DET__NAMESPACE`,
-        `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT`,
-        `BSOD_DET__EVIDENCE__DIR` (the resolved `artRoot`) and `KUBECONFIG`.
+        The runner gets the inherited environment without any `BSOD_*`,
+        bash startup and `_BD__RUNNER_KUBE_ENV_DROP` Env. Var., then
+        `bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
+        `BSOD_DET__ARMED__TIMEOUT`, `BSOD_DET__EVIDENCE__DIR` (the resolved
+        `artRoot`) and `KUBECONFIG` (the `kCfg` checked above).
 
         See `docs/guide--BSODdet.md` for prerequisites, side effects and
         artifacts.
@@ -329,7 +545,18 @@ class BSODdet:
             new run dir. name (`YYYYMMDDTHHmmssZ-watch-<pid>-<n>`) in
             `artRoot`. The `runID`, `outDir`, `summary` and `summaryErr` are
             `None` when there is no such single dir. (e.g. another run in
-            `artRoot`).
+            `artRoot`). It also has:
+              - isReady:    Whether the watcher of this run armed
+                            (`_ReadReady`).
+              - outcome:    `capture`, `noCrash`, `startupFailure` or
+                            `failure`, from the evidence of this run
+                            (see `_RunnerOutcome`): only `capture` and
+                            `noCrash` are verified results of a watch.
+                            It is `failure` (and a warning is logged)
+                            when the current context of `kCfg` no longer
+                            targets the approved cluster after the run:
+                            the runner reads `kCfg` for each call, so use
+                            a kubeconfig nothing changes during a watch.
 
         :raises RunnerWatchRefused:
             A check above failed.
@@ -380,12 +607,28 @@ class BSODdet:
             raise RunnerWatchRefused(
                 f'No compatible executable passive runner at `{runnerScr}`.'
             )
+        # The cluster the runner reaches with exactly this `KUBECONFIG`.
+        kCfg = fxtCfg.kCfg
+        approvedServer = os.environ.get(_BD__RUNNER_CLUSTER_OPT_IN_ENV)
+        if not approvedServer:
+            raise RunnerWatchRefused(
+                f'`{_BD__RUNNER_CLUSTER_OPT_IN_ENV}` must name the approved '
+                'cluster API server: the runner watch is opt-in for one '
+                'authorized cluster.'
+            )
+        if (_KubeServer(kCfg) != approvedServer):
+            raise RunnerWatchRefused(
+                f'The current context of the kubeconfig `{kCfg}` does not '
+                'target the approved cluster '
+                f'(`{_BD__RUNNER_CLUSTER_OPT_IN_ENV}`).'
+            )
 
         runnerEnv = {
             name: value for (name, value) in os.environ.items()
             if not (
                 name.startswith(_BD__RUNNER_ENV_DROP_PFX) or
-                (name in _BD__RUNNER_ENV_DROP)
+                (name in _BD__RUNNER_ENV_DROP) or
+                (name in _BD__RUNNER_KUBE_ENV_DROP)
             )
         }
         runnerEnv.update(detCfg.bsodDetEnv)
@@ -397,7 +640,7 @@ class BSODdet:
                 detCfg.timeout.armed
             ),
             'BSOD_DET__EVIDENCE__DIR': str(artRoot),
-            'KUBECONFIG': str(fxtCfg.kCfg),
+            'KUBECONFIG': kCfg,
         })
         try:
             prevEntries = {entry.name for entry in artRoot.iterdir()}
@@ -431,6 +674,23 @@ class BSODdet:
         (summary, summaryErr) = (
             (None, None) if (outDir is None) else _ReadSummary(outDir)
         )
+        isReady = (outDir is not None) and _ReadReady(outDir, runID)
+        # The runner read `kCfg` for each call: a changed cluster makes
+        #   any outcome unverified.
+        try:
+            isSameCluster = (_KubeServer(kCfg) == approvedServer)
+        except RunnerWatchRefused:
+            isSameCluster = False
+        if not isSameCluster:
+            logs.warning(
+                f'The current context of the kubeconfig `{kCfg}` no longer '
+                'targets the approved cluster after the runner exited: its '
+                'outcome is not verified.'
+            )
+        outcome = _RunnerOutcome(
+            result.exitStat, isReady, summary, (fxtCfg.ns, vmName, runID),
+            runnerEnv['BSOD_DET__ARMED__TIMEOUT'],
+        ) if isSameCluster else 'failure'
 
         return NamedDict(
             result=result,
@@ -438,6 +698,8 @@ class BSODdet:
             outDir=outDir,
             summary=summary,
             summaryErr=summaryErr,
+            isReady=isReady,
+            outcome=outcome,
         )
 
 
@@ -464,7 +726,9 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
         Fixture Configuration:
           - kCfg:
             The `KUBECONFIG` file for the watcher (default: `KUBECONFIG` Env.
-            Var. value (default: `'~/.kube/config'`)).
+            Var. value (default: `'~/.kube/config'`)). `WatchByRunner`
+            requires one absolute path, whose current context targets the
+            cluster `_BD__RUNNER_CLUSTER_OPT_IN_ENV` approves.
           - ns:
             Kubernetes Namespace of the watched VM (default:
             `.libs.CommonConstant.LPQE__DEF__NAMESPACE`).
@@ -515,10 +779,10 @@ def FxtBSODdet(request: Any) -> Generator[FxtObjBSODdet, None, None]:
             Parameters to be passed to test (default: `NamedDict()`).
 
     Call `bsodDet.Watch(vmName)` to watch a prepared VM, or, opted in for that
-    one VM, `bsodDet.WatchByRunner(vmName)` to watch it through the passive
-    pipeline runner. The fixture restores nothing: the watcher, the runner
-    and their preflight change the CUT and the VM, and the evidence is
-    retained.
+    one VM and its cluster, `bsodDet.WatchByRunner(vmName)` to watch it
+    through the passive pipeline runner. The fixture restores nothing: the
+    watcher, the runner and their preflight change the CUT and the VM, and
+    the evidence is retained.
 
     :yield:
         A `FxtObjBSODdet` where:

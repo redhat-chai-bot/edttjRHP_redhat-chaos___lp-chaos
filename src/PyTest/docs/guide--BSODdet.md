@@ -221,13 +221,21 @@ evidence, no process). It runs the installed passive pipeline runner, `bsod-runn
   - `src/scripts/bsod-pipeline/bsod-runner.sh` under `fxtInf.rootPath.bsodDet` is an executable file with the passive-only usage, the run directory and the
     settings of the runner of Tools pull request #24 (commit `fbb53b7`, see `_BD__RUNNER_CONTRACT`). An older runner with a crash injection mode is refused.
     There is no fallback to the watcher.
+  - `IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER` is exactly the `server` of the cluster of the `current-context` of `kCfg`: the operator's
+    approval of the cluster the runner reaches, as it calls `oc` with that `KUBECONFIG` and no `--context` or `--server`. The `kCfg` must be one absolute
+    path of a regular kubeconfig file whose current context names exactly one context and cluster with a `server`; a missing, unreadable, invalid or
+    ambiguous kubeconfig is refused, and no message shows its content or a server. This is checked after the checks above, just before the `artRoot`
+    is listed and the runner starts, and the runner gets exactly that `kCfg`.
+    `oc --kubeconfig <kCfg> config view --minify -o jsonpath='{.clusters[0].cluster.server}'` prints the value from the local file. The runner reads
+    `kCfg` again for each call, so use a kubeconfig file that nothing changes during the watch (not one that `oc login` or `oc config use-context`
+    rewrites): the fixture checks it again after the runner exits and reports any change as a `failure` outcome, but cannot undo a call already made.
 
-The runner gets the inherited environment without any `BSOD_*` variable (which could change its preflight or helpers) or bash startup setting, then
-`bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`, `BSOD_DET__ARMED__TIMEOUT` (`fxtInf.bsodDetCfg.timeout.armed`, default: `3600`, when
-`bsodDetEnv` leaves it unset or empty), `BSOD_DET__EVIDENCE__DIR` (the resolved `artRoot`) and `KUBECONFIG` (`kCfg`). Nothing skips or relaxes a runner
-or preflight check: the preflight and watcher settings that only the inherited environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`,
-`BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults. The runner needs the watcher prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the
-install path.
+The runner gets the inherited environment without any `BSOD_*` variable (which could change its preflight or helpers), bash startup setting or cluster
+fallback (`KUBERNETES_SERVICE_HOST`, `KUBERNETES_SERVICE_PORT`, `KUBERNETES_MASTER`), then `bsodDetEnv`, `BSOD_DET__NAMESPACE`, `BSOD_DET__VM__NAME`,
+`BSOD_DET__ARMED__TIMEOUT` (`fxtInf.bsodDetCfg.timeout.armed`, default: `3600`, when `bsodDetEnv` leaves it unset or empty), `BSOD_DET__EVIDENCE__DIR`
+(the resolved `artRoot`) and `KUBECONFIG` (the `kCfg` checked above). Nothing skips or relaxes a runner or preflight check: the preflight and watcher
+settings that only the inherited environment could set (e.g. `BSOD_DET__EVIDENCE__MIN_FREE_GIB`, `BSOD_DET__TIMEOUT__RECOVERY`) keep their defaults.
+The runner needs the watcher prerequisites above; see `src/scripts/bsod-pipeline/README.md` under the install path.
 
 The observation is passive and bounded: the runner injects nothing and watches for a crash that happens on its own for `BSOD_DET__ARMED__TIMEOUT` seconds.
 It bounds its preflight (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds) and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds),
@@ -239,21 +247,35 @@ non-fatal, it hot-adds a `pvpanic-pci` device and redefines the libvirt domain w
 verified capture of this run; without a crash before the deadline, it exits `1` and the VM is not stopped.
 
 `WatchByRunner()` returns the keys of `Watch()`. Its `runID` (`YYYYMMDDTHHmmssZ-watch-<pid>-<n>`) names the one new runner run directory in `artRoot`;
-`runID`, `outDir`, `summary` and `summaryErr` are `None` without a single new one (e.g. another run in `artRoot`), so run one watch at a time.
+`runID`, `outDir`, `summary` and `summaryErr` are `None` without a single new one (e.g. another run in `artRoot`), so run one watch at a time. It also
+returns `isReady`, whether the watcher armed (the `watcher-ready` file of the run directory holds exactly the run ID), and `outcome`. The `outcome` comes
+only from positive evidence of the runner and watcher of Tools pull request #24 (commit `0ff4997`, whose runner, watcher and summary writer are those of
+`fbb53b7` above): the exit status, the ready file and a summary of this run (`mode` `natural-rhov`, its `namespace`, `vm` and `runId`, a list of
+`stageErrors`). A detector that writes other evidence gets `failure`:
+  - `capture`: exit status `0`, armed, `ok` true and no stage error: a verified capture, which left the VM Stopped.
+  - `noCrash`: exit status `1`, armed, `ok` false and exactly the watcher's `detection` stage error `armed observation phase exceeded <N>s without a
+    crash`, where `<N>` is the `BSOD_DET__ARMED__TIMEOUT` the runner got: no capture decision completed before the deadline, the normal end of a
+    watch. The watcher records the same error, and responds to nothing, when it decides on a crash only at or after the deadline (its `watcher.log`
+    says so): its contract does not tell these apart.
+  - `startupFailure`: non-zero exit status, not armed, `ok` false and only `preflight` stage errors: the watcher's arming checks failed.
+  - `failure`: anything else, failing closed. This includes a failure before the watcher writes a summary (e.g. the runner preflight, its readiness
+    timeout or an earlier watcher check): the pinned runner reports it only in its exit status and messages, which other failures share, so it is not
+    told apart. It is also `failure` when the current context of `kCfg` no longer targets the approved cluster after the run.
 
 The explicitly selected live test `test--suites/ts--bsod/test_BSODdetRunner.py` (marker `bsod__runner`) calls it. Its autouse gate, which runs before the
 fixture is set up, skips it unless `-m bsod__runner` is the whole mark expression, and fails it unless `IENG_PYTEST____TS__BSOD____RUNNER_TARGET` names the
-target as `<namespace>/<vm>` or `BSOD_DET__EVIDENCE__MOUNT` is not an absolute path. Name the same VM in the opt-in, and the persistent evidence directory
-(not a symbolic link), which the test passes per call, unresolved, as `artRoot`:
+target as `<namespace>/<vm>` or `BSOD_DET__EVIDENCE__MOUNT` is not an absolute path. Name the same VM in the opt-in, the cluster API server of the
+`KUBECONFIG` file in the approval, and the persistent evidence directory (not a symbolic link), which the test passes per call, unresolved, as `artRoot`:
 ```bash
 IENG_PYTEST____TS__BSOD____RUNNER_TARGET='<namespace>/<vm>' \
 IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET='<namespace>/<vm>' \
+IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER='<cluster API server URL>' \
 BSOD_DET__EVIDENCE__MOUNT='<persistent evidence directory>' \
     python -m pytest -c pytest.ini test--suites/ -m bsod__runner
 ```
 The live test sets no `bsodDetEnv`, so the runner observes for the default 3600 seconds with its own setting defaults; call `WatchByRunner()` from your own
-test to set them. It passes when the runner reached this run's verdict (the summary of its run directory) and its exit status agrees with `summary.ok`. Run
-it only on an authorized, disposable CUT, against a disposable Windows VM prepared as in [Prerequisites](#prerequisites).
+test to set them. It passes only for the `capture` or `noCrash` outcome of this run; a startup failure, any other failure and an unverified result fail
+it. Run it only on an authorized, disposable CUT, against a disposable Windows VM prepared as in [Prerequisites](#prerequisites).
 
 
 ## Best Practices

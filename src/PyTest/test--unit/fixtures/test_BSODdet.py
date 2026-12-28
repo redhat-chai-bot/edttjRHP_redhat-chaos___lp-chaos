@@ -19,6 +19,7 @@ runID = '20261201T020304Z--01234567'
 watchScr = '/synthetic/bsodDet/src/scripts/host/bsod-watcher.sh'
 runnerScr = '/synthetic/bsodDet/src/scripts/bsod-pipeline/bsod-runner.sh'
 runnerRunID = '20261201T020304Z-watch-4242-17'
+approvedServer = 'https://api.synthetic.example:6443'
 # Every text the Fixture requires of the installed runner, and nothing else.
 runnerText = '\n'.join(MUT._BD__RUNNER_CONTRACT)
 
@@ -626,6 +627,10 @@ def RunnerContext(
         'SHELLOPTS': 'xtrace',
         'BASHOPTS': 'extglob',
         'BASH_FUNC_timeout%%': '() { :; }',
+        MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV: approvedServer,
+        'KUBERNETES_SERVICE_HOST': 'inherited.synthetic.example',
+        'KUBERNETES_SERVICE_PORT': '443',
+        'KUBERNETES_MASTER': 'https://inherited.synthetic.example',
     })
     access = mock.Mock(return_value=True)
     monkeypatch.setattr(MUT, 'os', SimpleNamespace(
@@ -633,6 +638,12 @@ def RunnerContext(
     ))
     readSummary = mock.Mock(return_value=(boundary.summary, None))
     monkeypatch.setattr(MUT, '_ReadSummary', readSummary)
+    kubeServer = mock.Mock(return_value=approvedServer)
+    monkeypatch.setattr(MUT, '_KubeServer', kubeServer)
+    readReady = mock.Mock(return_value=True)
+    monkeypatch.setattr(MUT, '_ReadReady', readReady)
+    runnerOutcome = mock.Mock(return_value='noCrash')
+    monkeypatch.setattr(MUT, '_RunnerOutcome', runnerOutcome)
     runner = paths.Make(runnerScr)
     runner.is_file.return_value = True
     runner.read_text.side_effect = None
@@ -647,7 +658,8 @@ def RunnerContext(
     ]
     return SimpleNamespace(
         **vars(context), access=access, readSummary=readSummary,
-        runner=runner, artRoot=artRoot,
+        kubeServer=kubeServer, readReady=readReady,
+        runnerOutcome=runnerOutcome, runner=runner, artRoot=artRoot,
     )
 
 
@@ -656,6 +668,7 @@ def ExpectedRunnerEnv(**settings: str) -> dict[str, str]:
         'PATH': '/synthetic/bin',
         'HOME': '/synthetic/home',
         MUT._BD__RUNNER_OPT_IN_ENV: 'synthetic-ns/vm-one',
+        MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV: approvedServer,
         'BSOD_DET__NAMESPACE': 'synthetic-ns',
         'BSOD_DET__VM__NAME': 'vm-one',
         'BSOD_DET__ARMED__TIMEOUT': '3600',
@@ -725,6 +738,8 @@ def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
     def Run(*args: object, **kwargs: object) -> SimpleNamespace:
         # The artifact root is listed before and after the runner only.
         assert (context.artRoot.iterdir.call_count == 1)
+        # The cluster is checked once, before the start.
+        context.kubeServer.assert_called_once_with('/synthetic/kubeconfig')
         return boundary.cmdRes
 
     boundary.commandRun.side_effect = Run
@@ -748,15 +763,26 @@ def test_WatchByRunner_RunsRunnerThenReturnsThisRunsSummary(
     )
     outDir = context.artRoot / runnerRunID
     context.readSummary.assert_called_once_with(outDir)
+    context.readReady.assert_called_once_with(outDir, runnerRunID)
+    # Checked again after the run, which read `kCfg` for each call.
+    assert (context.kubeServer.call_args_list ==
+            [mock.call('/synthetic/kubeconfig')] * 2)
+    context.runnerOutcome.assert_called_once_with(
+        7, True, boundary.summary, ('synthetic-ns', 'vm-one', runnerRunID),
+        '3600',
+    )
     assert (boundary.namedDict.call_args_list[-1] == mock.call(
         result=boundary.cmdRes,
         runID=runnerRunID,
         outDir=outDir,
         summary=boundary.summary,
         summaryErr=None,
+        isReady=True,
+        outcome='noCrash',
     ))
     assert (result.runID == runnerRunID)
     assert (result.outDir is outDir)
+    assert ((result.isReady, result.outcome) == (True, 'noCrash'))
     boundary.logs.warning.assert_not_called()
     boundary.clock.now.assert_not_called()
 
@@ -780,12 +806,19 @@ def test_WatchByRunner_DefaultsUnsetOrEmptyArmedTimeout(
     env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
     # The inherited `BSOD_DET__ARMED__TIMEOUT` (`1`) never applies.
     assert (env['BSOD_DET__ARMED__TIMEOUT'] == expected)
+    # The outcome is classified with the deadline the runner got.
+    assert (context.runnerOutcome.call_args.args[4] == expected)
     assert (context.boundary.environ == environ)
     assert (context.detCfg.bsodDetEnv == configured)
     assert (context.detCfg.timeout == SimpleNamespace(armed='7200'))
 
 
-def AssertStartedNothing(context: SimpleNamespace) -> None:
+def AssertStartedNothing(
+    context: SimpleNamespace,
+    isClusterChecked: bool = False,
+) -> None:
+    # The cluster is checked only after every other check passed.
+    if not isClusterChecked: context.kubeServer.assert_not_called()
     context.boundary.commandFactory.assert_not_called()
     context.artRoot.iterdir.assert_not_called()
     context.readSummary.assert_not_called()
@@ -998,15 +1031,22 @@ def test_WatchByRunner_ReturnsNoRunDirWithoutOneNewRunDir(
     context.artRoot.iterdir.side_effect = [
         [Entry('20261130T000000Z-watch-7-1')], after,
     ]
+    context.runnerOutcome.return_value = 'failure'
     result = context.bsodDet.WatchByRunner('vm-one')
     context.boundary.commandRun.assert_called_once()
     context.readSummary.assert_not_called()
+    context.readReady.assert_not_called()
+    context.runnerOutcome.assert_called_once_with(
+        7, False, None, ('synthetic-ns', 'vm-one', None), '3600',
+    )
     assert (context.boundary.namedDict.call_args_list[-1] == mock.call(
         result=context.boundary.cmdRes,
         runID=None,
         outDir=None,
         summary=None,
         summaryErr=None,
+        isReady=False,
+        outcome='failure',
     ))
     assert (result.result is context.boundary.cmdRes)
     context.boundary.logs.warning.assert_not_called()
@@ -1026,3 +1066,513 @@ def test_WatchByRunner_KeepsTheRunWhenTheArtRootCannotBeListedAfterIt(
     context.boundary.logs.warning.assert_called_once_with(
         f'Unreadable artifact root `/synthetic/evidence`: {err!r}.'
     )
+
+
+def test__BD__RUNNER_CLUSTER_OPT_IN_ENV_NamesTheDocumentedApproval() -> None:
+    assert (MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV == (
+        'IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER'
+    ))
+
+
+def test__BD__RUNNER_KUBE_ENV_DROP_WithholdsClusterFallbacks() -> None:
+    assert (MUT._BD__RUNNER_KUBE_ENV_DROP == (
+        'KUBERNETES_SERVICE_HOST', 'KUBERNETES_SERVICE_PORT',
+        'KUBERNETES_MASTER',
+    ))
+
+
+def test__BD__RUNNER_READY_FILE_NamesTheRunnerReadyFile() -> None:
+    assert (MUT._BD__RUNNER_READY_FILE == 'watcher-ready')
+
+
+def test__BD__RUNNER_SUMMARY_MODE_NamesThePassiveWatcherMode() -> None:
+    assert (MUT._BD__RUNNER_SUMMARY_MODE == 'natural-rhov')
+
+
+def test__BD__RUNNER_NO_CRASH_ERR_IsTheWatcherDeadlineStageError() -> None:
+    assert (MUT._BD__RUNNER_NO_CRASH_ERR.format(armed='3600') == (
+        'armed observation phase exceeded 3600s without a crash'
+    ))
+
+
+@pytest.mark.parametrize('approval', [
+    pytest.param(None, id='unset'),
+    pytest.param('', id='empty'),
+])
+def test_WatchByRunner_RefusesWithoutTheClusterApproval(
+    runnerContext: SimpleNamespace,
+    approval: str | None,
+) -> None:
+    context = runnerContext
+    context.boundary.environ.pop(MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV)
+    if (approval is not None):
+        context.boundary.environ[MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV] = approval
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        f'`{MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV}` must name the approved '
+        'cluster API server: the runner watch is opt-in for one authorized '
+        'cluster.'
+    ))
+    AssertStartedNothing(context)
+
+
+@pytest.mark.parametrize('server', [
+    pytest.param('https://api.other.example:6443', id='otherServer'),
+    pytest.param(f'{approvedServer}/', id='trailingSlash'),
+    pytest.param(f'{approvedServer} ', id='trailingSpace'),
+])
+def test_WatchByRunner_RefusesAnotherCluster(
+    runnerContext: SimpleNamespace,
+    server: str,
+) -> None:
+    context = runnerContext
+    context.kubeServer.return_value = server
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (str(raised.value) == (
+        'The current context of the kubeconfig `/synthetic/kubeconfig` does '
+        'not target the approved cluster '
+        f'(`{MUT._BD__RUNNER_CLUSTER_OPT_IN_ENV}`).'
+    ))
+    context.kubeServer.assert_called_once_with('/synthetic/kubeconfig')
+    AssertStartedNothing(context, isClusterChecked=True)
+
+
+def test_WatchByRunner_RefusesAClusterItCannotResolve(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    err = MUT.RunnerWatchRefused('synthetic: no single cluster server')
+    context.kubeServer.side_effect = err
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        context.bsodDet.WatchByRunner('vm-one')
+    assert (raised.value is err)
+    AssertStartedNothing(context, isClusterChecked=True)
+
+
+def test_WatchByRunner_ChecksAndPassesTheSameKubeconfig(
+    runnerContext: SimpleNamespace,
+) -> None:
+    context = runnerContext
+    context.runConfig.kCfg = mock.sentinel.kCfg
+    context.bsodDet.WatchByRunner('vm-one')
+    assert (context.kubeServer.call_args_list ==
+            [mock.call(mock.sentinel.kCfg)] * 2)
+    env = context.boundary.commandRun.call_args.kwargs['spPars']['env']
+    assert (env['KUBECONFIG'] is mock.sentinel.kCfg)
+
+
+@pytest.mark.parametrize('afterRun', [
+    pytest.param('https://api.other.example:6443', id='otherCluster'),
+    pytest.param(
+        MUT.RunnerWatchRefused('synthetic: unreadable'), id='unresolved',
+    ),
+])
+def test_WatchByRunner_FailsARunWhoseClusterChangedDuringIt(
+    runnerContext: SimpleNamespace,
+    afterRun: object,
+) -> None:
+    context = runnerContext
+    context.kubeServer.side_effect = [approvedServer, afterRun]
+    result = context.bsodDet.WatchByRunner('vm-one')
+    context.boundary.commandRun.assert_called_once()
+    context.runnerOutcome.assert_not_called()
+    assert ((result.runID, result.isReady, result.outcome) ==
+            (runnerRunID, True, 'failure'))
+    context.boundary.logs.warning.assert_called_once_with(
+        'The current context of the kubeconfig `/synthetic/kubeconfig` no '
+        'longer targets the approved cluster after the runner exited: its '
+        'outcome is not verified.'
+    )
+
+
+class SyntheticYAMLError(Exception):
+    '''Stands in for `yaml.YAMLError`.'''
+
+
+def KubeCfg(server: object = approvedServer, **changes: object) -> dict:
+    '''A parsed synthetic kubeconfig with `changes` (fake token only).'''
+    return {
+        'current-context': 'synthetic-ctx',
+        'contexts': [
+            'not-a-mapping',
+            {'name': 'other-ctx', 'context': {'cluster': 'other-cluster'}},
+            {'name': 'synthetic-ctx', 'context': {
+                'cluster': 'synthetic-cluster', 'user': 'synthetic-user',
+            }},
+        ],
+        'clusters': [
+            {'name': 'other-cluster', 'cluster': {
+                'server': 'https://api.other.example:6443',
+            }},
+            {'name': 'synthetic-cluster', 'cluster': {'server': server}},
+        ],
+        'users': [{'name': 'synthetic-user', 'user': {
+            'token': 'synthetic-secret-token',
+        }}],
+        **changes,
+    }
+
+
+@pytest.fixture(name='kubeFileContext')
+def KubeFileContext(
+    testBoundaries: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    kubeFile = testBoundaries.paths.Make('/synthetic/kubeconfig')
+    kubeFile.is_file.return_value = True
+    kubeFile.read_text.side_effect = None
+    kubeFile.read_text.return_value = 'canned-kubeconfig-text'
+    safeLoad = mock.Mock(return_value=KubeCfg())
+    monkeypatch.setattr(MUT, 'yaml', SimpleNamespace(
+        safe_load=safeLoad, YAMLError=SyntheticYAMLError,
+    ))
+    return SimpleNamespace(kubeFile=kubeFile, safeLoad=safeLoad)
+
+
+def test__ReadKubeServer_ReturnsTheServerOfTheCurrentContextCluster(
+    kubeFileContext: SimpleNamespace,
+) -> None:
+    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') == approvedServer)
+    kubeFileContext.kubeFile.read_text.assert_called_once_with(
+        encoding='utf-8',
+    )
+    kubeFileContext.safeLoad.assert_called_once_with('canned-kubeconfig-text')
+
+
+def test__ReadKubeServer_ReadsOnlyARegularFile(
+    kubeFileContext: SimpleNamespace,
+) -> None:
+    # E.g. a FIFO, which each reader could read differently.
+    kubeFileContext.kubeFile.is_file.return_value = False
+    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+    kubeFileContext.kubeFile.read_text.assert_not_called()
+
+
+@pytest.mark.parametrize(('readErr', 'loadErr'), [
+    pytest.param(
+        PermissionError('synthetic-secret-token'), None, id='unreadable',
+    ),
+    pytest.param(
+        UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic-secret-token'),
+        None, id='notUTF8',
+    ),
+    pytest.param(
+        None, SyntheticYAMLError('synthetic-secret-token'), id='notYAML',
+    ),
+    pytest.param(None, RecursionError('synthetic-secret-token'), id='tooDeep'),
+])
+def test__ReadKubeServer_ReturnsNoneForAnUnreadableFile(
+    kubeFileContext: SimpleNamespace,
+    readErr: Exception | None,
+    loadErr: Exception | None,
+) -> None:
+    kubeFileContext.kubeFile.read_text.side_effect = readErr
+    kubeFileContext.safeLoad.side_effect = loadErr
+    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+
+
+@pytest.mark.parametrize('kubeCfg', [
+    pytest.param(None, id='empty'),
+    pytest.param(['not-a-mapping'], id='notMapping'),
+    pytest.param(KubeCfg(**{'current-context': ''}), id='noCurrentContext'),
+    pytest.param(KubeCfg(**{'current-context': 7}), id='currentContextNotStr'),
+    # Without a `current-context`, an entry without a name is not taken.
+    pytest.param({
+        'contexts': [{'context': {'cluster': 'synthetic-cluster'}}],
+        'clusters': [{
+            'name': 'synthetic-cluster',
+            'cluster': {'server': approvedServer},
+        }],
+    }, id='unnamedContextWithoutCurrentContext'),
+    pytest.param(
+        KubeCfg(contexts={'synthetic-ctx': {}}), id='contextsNotList',
+    ),
+    pytest.param(
+        KubeCfg(**{'current-context': 'missing-ctx'}), id='noContext',
+    ),
+    pytest.param(KubeCfg(contexts=[
+        {'name': 'synthetic-ctx', 'context': {'cluster': 'synthetic-cluster'}},
+        {'name': 'synthetic-ctx', 'context': {'cluster': 'other-cluster'}},
+    ]), id='twoContexts'),
+    pytest.param(KubeCfg(contexts=[
+        {'name': 'synthetic-ctx', 'context': 'synthetic-cluster'},
+    ]), id='contextNotMapping'),
+    # Without a cluster name, a cluster without a name is not taken.
+    pytest.param(KubeCfg(
+        contexts=[{'name': 'synthetic-ctx', 'context': {'user': 'u'}}],
+        clusters=[{'cluster': {'server': approvedServer}}],
+    ), id='unnamedClusterWithoutClusterName'),
+    pytest.param(
+        KubeCfg(clusters={'synthetic-cluster': {}}), id='clustersNotList',
+    ),
+    pytest.param(KubeCfg(clusters=[]), id='noCluster'),
+    pytest.param(KubeCfg(clusters=[
+        {'name': 'synthetic-cluster', 'cluster': {'server': approvedServer}},
+        {'name': 'synthetic-cluster', 'cluster': {'server': approvedServer}},
+    ]), id='twoClusters'),
+    pytest.param(KubeCfg(clusters=[
+        {'name': 'synthetic-cluster', 'cluster': approvedServer},
+    ]), id='clusterNotMapping'),
+    pytest.param(KubeCfg(server=None), id='noServer'),
+    pytest.param(KubeCfg(server=''), id='emptyServer'),
+    pytest.param(KubeCfg(server=6443), id='serverNotStr'),
+])
+def test__ReadKubeServer_ReturnsNoneWithoutASingleServer(
+    kubeFileContext: SimpleNamespace,
+    kubeCfg: object,
+) -> None:
+    kubeFileContext.safeLoad.return_value = kubeCfg
+    assert (MUT._ReadKubeServer('/synthetic/kubeconfig') is None)
+
+
+@pytest.fixture(name='kubeContext')
+def KubeContext(
+    testBoundaries: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    kubeFile = testBoundaries.paths.Make('/synthetic/kubeconfig')
+    kubeFile.is_absolute.return_value = True
+    readKubeServer = mock.Mock(return_value=approvedServer)
+    monkeypatch.setattr(MUT, '_ReadKubeServer', readKubeServer)
+    monkeypatch.setattr(MUT, 'os', SimpleNamespace(
+        environ=testBoundaries.environ, pathsep=':',
+    ))
+    return SimpleNamespace(
+        boundary=testBoundaries, readKubeServer=readKubeServer,
+    )
+
+
+def test__KubeServer_ReturnsTheServerItReads(
+    kubeContext: SimpleNamespace,
+) -> None:
+    assert (MUT._KubeServer('/synthetic/kubeconfig') == approvedServer)
+    kubeContext.readKubeServer.assert_called_once_with('/synthetic/kubeconfig')
+
+
+@pytest.mark.parametrize('kCfg', [
+    pytest.param(7, id='notString'),
+    pytest.param('', id='empty'),
+    pytest.param('/synthetic/a:/synthetic/b', id='list'),
+    pytest.param('relative/kubeconfig', id='relative'),
+])
+def test__KubeServer_RefusesAnythingButOneAbsolutePath(
+    kubeContext: SimpleNamespace,
+    kCfg: object,
+) -> None:
+    paths = kubeContext.boundary.paths
+    paths.Make('relative/kubeconfig').is_absolute.return_value = False
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        MUT._KubeServer(kCfg)
+    assert (str(raised.value) == (
+        f'The `kCfg` must be one absolute kubeconfig path: `{kCfg!r}`.'
+    ))
+    kubeContext.readKubeServer.assert_not_called()
+
+
+def test__KubeServer_RefusesWithoutASingleServer(
+    kubeContext: SimpleNamespace,
+) -> None:
+    kubeContext.readKubeServer.return_value = None
+    with pytest.raises(MUT.RunnerWatchRefused) as raised:
+        MUT._KubeServer('/synthetic/kubeconfig')
+    assert (str(raised.value) == (
+        'The kubeconfig `/synthetic/kubeconfig` names no single cluster '
+        'server for its current context: it is unreadable, invalid or '
+        'ambiguous.'
+    ))
+    # The raising frame holds no file content, e.g. for `pytest -l`.
+    assert (set(raised.traceback[-1].frame.f_locals) == {'kCfg', 'server'})
+    assert ((raised.value.__cause__, raised.value.__context__) == (None, None))
+
+
+@pytest.mark.parametrize(('isLink', 'isFile', 'text', 'readErr', 'expected'), [
+    pytest.param(False, True, f'{runnerRunID}\n', None, True, id='armed'),
+    pytest.param(True, True, f'{runnerRunID}\n', None, False, id='symlink'),
+    pytest.param(False, False, f'{runnerRunID}\n', None, False, id='notFile'),
+    pytest.param(False, True, runnerRunID, None, False, id='noNewline'),
+    pytest.param(
+        False, True, f'{runnerRunID}\nextra\n', None, False, id='extraLine',
+    ),
+    pytest.param(False, True, 'other-run\n', None, False, id='otherRun'),
+    pytest.param(
+        False, True, None, PermissionError('synthetic'), False,
+        id='unreadable',
+    ),
+    pytest.param(
+        False, True, None,
+        UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'synthetic'), False,
+        id='notUTF8',
+    ),
+])
+def test__ReadReady_RequiresExactlyThisRunIDInARegularFile(
+    testBoundaries: SimpleNamespace,
+    isLink: bool,
+    isFile: bool,
+    text: str | None,
+    readErr: Exception | None,
+    expected: bool,
+) -> None:
+    paths = testBoundaries.paths
+    outDir = paths.Make(f'/synthetic/evidence/{runnerRunID}')
+    readyFile = outDir / 'watcher-ready'
+    readyFile.is_symlink.return_value = isLink
+    readyFile.is_file.return_value = isFile
+    readyFile.read_text.side_effect = readErr
+    readyFile.read_text.return_value = text
+    assert (MUT._ReadReady(outDir, runnerRunID) is expected)
+    if (isLink or not isFile): readyFile.read_text.assert_not_called()
+    else: readyFile.read_text.assert_called_once_with(encoding='utf-8')
+
+
+DEADLINE_ERR = {
+    'stage': 'detection',
+    'error': 'armed observation phase exceeded 3600s without a crash',
+    'at': '2026-12-01T03:04:05Z',
+}
+ARMING_ERR = {
+    'stage': 'preflight',
+    'error': 'bridge--host-guest.py ping failed before arming',
+    'at': '2026-12-01T02:04:05Z',
+}
+
+
+def RunnerSummary(ok: object, *stageErrors: object, **changes: object) -> dict:
+    '''A synthetic summary of the runner run `runnerRunID`.'''
+    return {
+        'ok': ok, 'mode': 'natural-rhov', 'namespace': 'synthetic-ns',
+        'vm': 'vm-one', 'runId': runnerRunID, 'artifacts': [],
+        'stageErrors': list(stageErrors), 'invalidArtifacts': [],
+        'missingRequiredArtifactTypes': [], **changes,
+    }
+
+
+@pytest.mark.parametrize(('exitStat', 'isReady', 'summary', 'expected'), [
+    pytest.param(0, True, RunnerSummary(True), 'capture', id='capture'),
+    pytest.param(
+        0, True, RunnerSummary(False), 'failure', id='captureNotOk',
+    ),
+    pytest.param(
+        1, False, RunnerSummary(True, ARMING_ERR), 'failure',
+        id='armingFailureWithOk',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR), 'noCrash', id='noCrash',
+    ),
+    pytest.param(
+        1, False, RunnerSummary(False, ARMING_ERR), 'startupFailure',
+        id='armingFailure',
+    ),
+    pytest.param(
+        2, False, RunnerSummary(False, ARMING_ERR, {
+            'stage': 'preflight',
+            'error': 'event watcher exited before arming',
+        }), 'startupFailure', id='armingFailures',
+    ),
+    # Fail closed: anything else.
+    pytest.param(1, False, None, 'failure', id='noSummary'),
+    pytest.param(
+        0, True, ['not-a-mapping'], 'failure', id='summaryNotMapping',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR, runId='other-run'),
+        'failure', id='otherRunID',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR, namespace='other-ns'),
+        'failure', id='otherNamespace',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR, vm='other-vm'),
+        'failure', id='otherVM',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR, mode='intentional'),
+        'failure', id='otherMode',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, stageErrors=None), 'failure',
+        id='stageErrorsNotList',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, 'detection'), 'failure',
+        id='stageErrorNotMapping',
+    ),
+    pytest.param(
+        0, False, RunnerSummary(True), 'failure', id='captureNotArmed',
+    ),
+    pytest.param(1, True, RunnerSummary(True), 'failure', id='okWithFailure'),
+    pytest.param(
+        0, True, RunnerSummary(True, DEADLINE_ERR), 'failure',
+        id='okWithStageError',
+    ),
+    pytest.param(
+        0, True, RunnerSummary(False, DEADLINE_ERR), 'failure',
+        id='deadlineWithSuccess',
+    ),
+    pytest.param(
+        2, True, RunnerSummary(False, DEADLINE_ERR), 'failure',
+        id='deadlineWithOtherStatus',
+    ),
+    pytest.param(
+        1, False, RunnerSummary(False, DEADLINE_ERR), 'failure',
+        id='deadlineNotArmed',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, {
+            **DEADLINE_ERR,
+            'error': 'armed observation phase exceeded 900s without a crash',
+        }), 'failure', id='otherDeadline',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, DEADLINE_ERR, {
+            'stage': 'memory', 'error': 'synthetic',
+        }), 'failure', id='deadlineAndOtherError',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, {
+            'stage': 'detection',
+            'error': 'ambiguous or unavailable crash evidence',
+        }), 'failure', id='ambiguousEvidence',
+    ),
+    pytest.param(
+        143, True, RunnerSummary(False, {
+            'stage': 'interrupted', 'error': 'received signal',
+        }), 'failure', id='interrupted',
+    ),
+    pytest.param(
+        1, True, RunnerSummary(False, ARMING_ERR), 'failure',
+        id='armingFailureButArmed',
+    ),
+    pytest.param(
+        0, False, RunnerSummary(False, ARMING_ERR), 'failure',
+        id='armingFailureWithSuccess',
+    ),
+    pytest.param(
+        1, False, RunnerSummary(False, ARMING_ERR, DEADLINE_ERR), 'failure',
+        id='armingAndDetectionErrors',
+    ),
+    pytest.param(1, False, RunnerSummary(False), 'failure', id='noStageError'),
+    pytest.param(
+        1, True, RunnerSummary('false', DEADLINE_ERR), 'failure',
+        id='okNotBoolean',
+    ),
+])
+def test__RunnerOutcome_ClassifiesOnlyVerifiedEvidence(
+    exitStat: int,
+    isReady: bool,
+    summary: object,
+    expected: str,
+) -> None:
+    assert (MUT._RunnerOutcome(
+        exitStat, isReady, summary, ('synthetic-ns', 'vm-one', runnerRunID),
+        '3600',
+    ) == expected)
+
+
+def test__RunnerOutcome_FailsWithoutARunID() -> None:
+    assert (MUT._RunnerOutcome(
+        1, True, RunnerSummary(False, DEADLINE_ERR, runId=None),
+        ('synthetic-ns', 'vm-one', None), '3600',
+    ) == 'failure')

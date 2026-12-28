@@ -32,9 +32,10 @@ installers). It targets the `apps/bsod-detector` sub-tree of the [RedHatQE/OpenS
 `main` branch, which does not have it yet: [pull request #24](https://github.com/RedHatQE/OpenShift-LP-QE--Tools/pull/24), which adds it, is still open.
 Until the installer is enabled, place the contents of an `apps/bsod-detector` tree directly in `fxtInf.rootPath.bsodDet` yourself (its watcher is then at
 `src/scripts/host/bsod-watcher.sh` there). Only a test's call runs that installed detector: `Watch()` runs its watcher, and `WatchByRunner()` runs its
-passive pipeline runner only when its explicit opt-in, `IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET`, is exactly the `<ns>/<vmName>` of the call
-and its other checks pass, including a compatible installed runner. Use either only on a disposable VM of an authorized, disposable CUT; the fixture cannot
-check that. See the guide's [Prerequisites](docs/guide--BSODdet.md#prerequisites) and [Opt-in Runner Watch](docs/guide--BSODdet.md#opt-in-runner-watch).
+passive pipeline runner only when its explicit opt-in, `IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_TARGET`, is exactly the `<ns>/<vmName>` of the call,
+`IENG_PYTEST____FXT__BSODDET____RUNNER_WATCH_CLUSTER` approves the cluster its kubeconfig targets, and its other checks pass, including a compatible
+installed runner. Use either only on a disposable VM of an authorized, disposable CUT; the fixture cannot check that. See the guide's
+[Prerequisites](docs/guide--BSODdet.md#prerequisites) and [Opt-in Runner Watch](docs/guide--BSODdet.md#opt-in-runner-watch).
 
 
 ## Configure and Write a Test
@@ -224,8 +225,9 @@ watcher, network, CUT or VM is used.
 
 The `fxtBSODdet` runner contracts are in
 [`test--contract/fixtures/BSODdet/test_BSODdet_runner.py`](test--contract/fixtures/BSODdet/test_BSODdet_runner.py). They run the opt-in
-`WatchByRunner()` the same way, on a synthetic install whose runner holds an inert excerpt of the passive runner (never run), check its refusals, and drive
-the gate of the live runner test with stand-ins. Their installed-runner check runs only when a detector is installed at the default install path.
+`WatchByRunner()` the same way, on a synthetic install whose runner holds an inert excerpt of the passive runner (never run) and a synthetic kubeconfig
+(no credentials), check its refusals, including an unapproved cluster, and its outcome classification on fabricated evidence, and drive the gate and
+verdict of the live runner test with stand-ins. Their installed-runner check runs only when a detector is installed at the default install path.
 
 The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
 synthetic archive served by an inert local `curl` stand-in, with inert `pip` and `envsubst` stand-ins and no network, and need `bash`, GNU `tar`, `gzip`
