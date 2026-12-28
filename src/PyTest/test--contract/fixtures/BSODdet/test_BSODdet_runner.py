@@ -36,7 +36,7 @@ from libs.Utils import CmdExec as CmdExecModule
 # Register the real Fixture in this module: `pytest--contract.ini` keeps the
 #   root `conftest.py`, which registers it otherwise, out (`--confcutdir`).
 FxtBSODdet = BSODdet.FxtBSODdet
-PYTEST_ROOT = Path(__file__).parents[1]
+PYTEST_ROOT = Path(__file__).parents[3]
 LIVE_TEST = PYTEST_ROOT / 'test--suites/ts--bsod/test_BSODdetRunner.py'
 NS = 'synthetic-ns'
 VM_NAME = 'synthetic-vm'

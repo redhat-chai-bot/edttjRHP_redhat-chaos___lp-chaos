@@ -65,12 +65,12 @@ sequenceDiagram
 ### Offline Test Flow
 
 The offline tests never reach the watcher. The unit tests (`test--unit/fixtures/test_BSODdet.py`) mock every collaborator of the fixture module. The
-evidence contract tests (`test--contract/test_BSODdet_evidence.py`) run the fixture, `Watch()`, the `NamedDict` merges, `CmdExec` and the summary parsing,
-and replace only the process boundary: `subprocess.run`, as `CmdExec` looks it up, is an inert stand-in that records the watcher command and environment,
-then writes fabricated evidence, if any, into `<artRoot>/<runID>` under `tmp_path` or raises a start error. The install path holds no watcher, and the
-process start functions of `subprocess` and `os` fail the test. No network, CUT or VM is used. The runner contract tests
-(`test--contract/test_BSODdet_runner.py`) do the same for [`WatchByRunner()`](#opt-in-runner-watch), with an inert runner excerpt that is never run, and
-drive the gate of its live test with stand-ins. See the [Offline Contract Tests](../README.md#offline-contract-tests).
+evidence contract tests (`test--contract/fixtures/BSODdet/test_BSODdet_evidence.py`) run the fixture, `Watch()`, the `NamedDict` merges, `CmdExec` and
+the summary parsing, and replace only the process boundary: `subprocess.run`, as `CmdExec` looks it up, is an inert stand-in that records the watcher
+command and environment, then writes fabricated evidence, if any, into `<artRoot>/<runID>` under `tmp_path` or raises a start error. The install path
+holds no watcher, and the process start functions of `subprocess` and `os` fail the test. No network, CUT or VM is used. The runner contract tests
+(`test--contract/fixtures/BSODdet/test_BSODdet_runner.py`) do the same for [`WatchByRunner()`](#opt-in-runner-watch), with an inert runner excerpt that
+is never run, and drive the gate of its live test with stand-ins. See the [Offline Contract Tests](../README.md#offline-contract-tests).
 
 ```mermaid
 sequenceDiagram

@@ -211,16 +211,19 @@ python -m pytest -c pytest--unit.ini test--unit/
 The VM-template contracts are in [`test--contract/test_YAML_confTemplate.py`](test--contract/test_YAML_confTemplate.py). They read the template under
 `conf/VM/` and use real Jinja rendering and YAML parsing, rather than mocking those collaborators as isolated unit tests do.
 
-The `fxtBSODdet` layout contracts are in [`test--contract/test_BSODdet_layout.py`](test--contract/test_BSODdet_layout.py). They run the BSOD Detector
+The `fxtBSODdet` layout contracts are in
+[`test--contract/fixtures/BSODdet/test_BSODdet_layout.py`](test--contract/fixtures/BSODdet/test_BSODdet_layout.py). They run the BSOD Detector
 installer on a synthetic archive served by an inert local `curl` stand-in, with no network, and need `bash`, GNU `tar`, `gzip` and GNU coreutils. The `mv`
 and `rm` stand-ins fail or interrupt selected calls to check that the existing install is kept.
 
-The `fxtBSODdet` evidence contracts are in [`test--contract/test_BSODdet_evidence.py`](test--contract/test_BSODdet_evidence.py). They run the real
-fixture and `Watch()` with real `NamedDict` merges, `CmdExec` and summary parsing, and replace only the process boundary (`subprocess.run`, as `CmdExec`
-looks it up) with an inert stand-in that writes fabricated evidence under `tmp_path`. The process start functions of `subprocess` and `os` fail the test,
-and no watcher, network, CUT or VM is used.
+The `fxtBSODdet` evidence contracts are in
+[`test--contract/fixtures/BSODdet/test_BSODdet_evidence.py`](test--contract/fixtures/BSODdet/test_BSODdet_evidence.py). They run the real fixture and
+`Watch()` with real `NamedDict` merges, `CmdExec` and summary parsing, and replace only the process boundary (`subprocess.run`, as `CmdExec` looks it up)
+with an inert stand-in that writes fabricated evidence under `tmp_path`. The process start functions of `subprocess` and `os` fail the test, and no
+watcher, network, CUT or VM is used.
 
-The `fxtBSODdet` runner contracts are in [`test--contract/test_BSODdet_runner.py`](test--contract/test_BSODdet_runner.py). They run the opt-in
+The `fxtBSODdet` runner contracts are in
+[`test--contract/fixtures/BSODdet/test_BSODdet_runner.py`](test--contract/fixtures/BSODdet/test_BSODdet_runner.py). They run the opt-in
 `WatchByRunner()` the same way, on a synthetic install whose runner holds an inert excerpt of the passive runner (never run), check its refusals, and drive
 the gate of the live runner test with stand-ins. Their installed-runner check runs only when a detector is installed at the default install path.
 

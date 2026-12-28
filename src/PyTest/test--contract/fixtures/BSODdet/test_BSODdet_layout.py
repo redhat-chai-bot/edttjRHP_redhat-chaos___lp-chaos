@@ -22,7 +22,7 @@ import pytest
 from fixtures import BSODdet
 
 
-PYTEST_ROOT = Path(__file__).parents[1]
+PYTEST_ROOT = Path(__file__).parents[3]
 GUIDE = PYTEST_ROOT / 'docs/guide--BSODdet.md'
 # The installer, disabled (`.sh.0`) until it is renamed to be enabled.
 SETUP_SCR_NAMES = ('setup--fxt--BSODdet.sh.0', 'setup--fxt--BSODdet.sh')
