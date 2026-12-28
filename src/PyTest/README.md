@@ -258,6 +258,11 @@ Markers in `ts--bsod/`:
     Detector pipeline runner, which also changes the VM crash policy. It runs only when `-m bsod__runner` is the whole mark expression, the VM is named
     twice and the evidence directory is given; see [the guide](docs/guide--BSODdet.md#opt-in-runner-watch).
 
+Markers in the `ts--CNV/`:
+  - `cnv__cdi`: [CDI clone resiliency tests](test--suites/ts--CNV/test_CDIcloneResiliency.py) clone a PVC with all-default DataVolume settings, and across
+    Namespaces with a mid-clone source-project deletion. Both tests record the observed clone outcome into the JUnit report and pass either way: only a broken
+    setup fails. A run takes about 35 minutes.
+
 Inspect live-suite selection without executing fixture setup:
 ```bash
 python -m pytest -c pytest.ini test--suites/ --collect-only
