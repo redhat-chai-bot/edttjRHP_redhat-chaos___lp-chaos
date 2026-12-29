@@ -14,16 +14,20 @@ a `test_*.py` file). See `docs/guide--BSODdet.md` for usage and limits:
     with BgRunnerWatch(
         fxtBSODdet.bsodDet, vmName, ns=ns, artRoot=artRoot, armedTimeout=900,
     ) as watch:
-        watch.Start()
-        assert watch.WaitArmed(2400)  # Armed, and running at this check.
+        watch.Start()  # Not armed readiness: only the thread started.
         RunAuthorizedWorkload()  # Test specific, not provided here.
         run = watch.Wait()
     assert (run.outcome in ('capture', 'noCrash'))
+
+It does not report when the watcher arms: it does not learn the run ID of the
+runner while the call runs, so nothing ties a new run dir. in the shared
+persistent evidence dir. to this call (another run can write there), and it
+claims no readiness. `Wait()` returns the result of `WatchByRunner`, with its
+`isReady` and `outcome`.
 '''
 import logging
 from pathlib import Path
 import threading
-import time
 from types import TracebackType
 from typing import Self
 
@@ -37,25 +41,10 @@ logs = logging.getLogger()
 #   runner accepts (`^[1-9][0-9]{0,8}$`).
 _ARMED_ENV = 'BSOD_DET__ARMED__TIMEOUT'
 _MAX_ARMED_TIMEOUT = 999_999_999
-# The run dir. name pattern and ready file check of `WatchByRunner`, bound
-#   at import, so a change of the Fixture fails here, not during a watch.
-_RUN_ID_RE = BSODdet._BD__RUNNER_RUN_ID_RE
-_ReadReady = BSODdet._ReadReady
 # Held while a `BgRunnerWatch` call of this process has not returned: one
 #   runner watch at a time, as `WatchByRunner` takes the one new run dir. in
 #   `artRoot` as its own and its opt-in names one VM.
 _ACTIVE = threading.Lock()
-
-
-def _IsSeconds(value: object) -> bool:
-    '''
-    Whether `value` is a positive `int` or `float` (not a `bool`) of at most
-    `threading.TIMEOUT_MAX`, so finite.
-    '''
-    return (
-        isinstance(value, (int, float)) and not isinstance(value, bool) and
-        (0 < value <= threading.TIMEOUT_MAX)
-    )
 
 
 class BgRunnerWatch:
@@ -69,7 +58,8 @@ class BgRunnerWatch:
     and sends no signal. A signal sent to the process group of the test
     (e.g. Ctrl-C) still reaches the runner, which runs in that group: the
     runner of RedHatQE/OpenShift-LP-QE--Tools pull request #24 (commit
-    `0ff4997`) then exits and asks its watcher to stop.
+    `0ff4997`) then asks its preflight or watcher to stop, waits for it and
+    exits.
     '''
 
     def __init__(
@@ -117,7 +107,6 @@ class BgRunnerWatch:
             )
         self._bsodDet = bsodDet
         self._vmName = vmName
-        self._artRoot = artRoot
         self._fxtCfgArgs = NamedDict(
             ns=ns,
             fxtInf=NamedDict(bsodDetCfg=NamedDict(
@@ -128,9 +117,6 @@ class BgRunnerWatch:
         # `new`, then `entered`, then `exited`.
         self._state = 'new'
         self._thread: threading.Thread | None = None
-        # Set once the call has returned or raised.
-        self._done = threading.Event()
-        self._prevEntries: set[str] | None = None
         self._result: NamedDict | None = None
         self._err: BaseException | None = None
         self._isRetrieved = False
@@ -155,8 +141,9 @@ class BgRunnerWatch:
     ) -> None:
         '''
         Wait, without a time limit, until a started call returns. Only a
-        `KeyboardInterrupt` (e.g. Ctrl-C) ends this wait early; Python still
-        waits for the thread before it exits.
+        `KeyboardInterrupt` (e.g. Ctrl-C) ends this wait early; a normal
+        Python exit still waits for the thread, but a further
+        `KeyboardInterrupt` then, or a killed process, does not.
 
         Then raise the exception of the call that no `Wait` retrieved, unless
         the block raised: the block exception then propagates, with a note
@@ -186,8 +173,8 @@ class BgRunnerWatch:
 
         Returning means only that the background thread started, not that the
         call was entered, its checks passed, the runner started or the watcher
-        armed (see `WaitArmed`). A refusal (`RunnerWatchRefused`) is raised by
-        `Wait`, or at the block exit.
+        armed: the helper never tells when it arms. A refusal
+        (`RunnerWatchRefused`) is raised by `Wait`, or at the block exit.
 
         :raises RuntimeError:
             Not inside the `with` block, already started, or the call of
@@ -199,10 +186,8 @@ class BgRunnerWatch:
             )
         if (self._thread is not None):
             raise RuntimeError('This `BgRunnerWatch` was already started.')
-        # List `artRoot` before the call can create its run dir. Neither the
-        #   listing nor the thread object has a side effect, so only the start
-        #   is left once the lock is taken.
-        prevEntries = self._ListArtRoot()
+        # Built before the lock is taken (no side effect), so only the start
+        #   is left then.
         thread = threading.Thread(
             target=self._Run, name='bsodDet-bgRunnerWatch', daemon=False,
         )
@@ -211,7 +196,7 @@ class BgRunnerWatch:
                 'The call of another `BgRunnerWatch` has not returned yet: '
                 'run one runner watch at a time.'
             )
-        (self._prevEntries, self._thread) = (prevEntries, thread)
+        self._thread = thread
         try:
             thread.start()
         except Exception:
@@ -230,89 +215,7 @@ class BgRunnerWatch:
             # Any exception, e.g. a PyTest outcome, for `Wait` to re-raise.
             self._err = err
         finally:
-            self._done.set()
             _ACTIVE.release()
-
-    def _ListArtRoot(self) -> set[str] | None:
-        '''
-        List the resolved `artRoot`.
-
-        :return:
-            Its entry names, or `None` when it cannot be listed.
-        '''
-        try:
-            return {entry.name for entry in self._artRoot.resolve().iterdir()}
-        except (OSError, RuntimeError):
-            # `RuntimeError`: a symbolic link loop (Python < 3.13).
-            return None
-
-    def _IsArmed(self) -> bool:
-        '''
-        Check whether the watcher of the call armed, with the run dir. name
-        pattern and ready file check of the Fixture.
-
-        :return:
-            Whether the resolved `artRoot` holds exactly one new runner run
-            dir. (absent when `Start` listed it), not a symbolic link, and its
-            ready file holds its name, as `WatchByRunner` reads `isReady`.
-        '''
-        entries = self._ListArtRoot()
-        if (self._prevEntries is None) or (entries is None):
-            return False
-        try:
-            outDirs = [
-                outDir for outDir in (
-                    self._artRoot.resolve() / name
-                    for name in (entries - self._prevEntries)
-                    if _RUN_ID_RE.fullmatch(name)
-                )
-                if outDir.is_dir() and not outDir.is_symlink()
-            ]
-        except (OSError, RuntimeError):
-            return False
-        return (len(outDirs) == 1) and _ReadReady(outDirs[0], outDirs[0].name)
-
-    def WaitArmed(self, timeout: float, *, interval: float = 5.0) -> bool:
-        '''
-        Wait until the watcher of the call arms, the call returns or
-        `timeout` ends, checking every `interval` sec.
-
-        :param timeout:
-            The longest wait (sec.): it bounds this wait only, not the call.
-        :param interval:
-            The time between checks (sec.); a return of the call ends the
-            wait at once.
-
-        :return:
-            Whether, at the last check, the watcher had armed (`_IsArmed`) and
-            the call had not returned. A snapshot only: the call can return at
-            any time, e.g. after a capture or at the end of the armed window.
-            `False` after a refusal or a failure before arming, at the end of
-            `timeout`, or when `Start` could not list `artRoot`.
-
-        :raises RuntimeError:
-            Not started.
-        :raises ValueError:
-            The `timeout` or `interval` is not a positive number of at most
-            `threading.TIMEOUT_MAX`.
-        '''
-        for (name, value) in (('timeout', timeout), ('interval', interval)):
-            if not _IsSeconds(value):
-                raise ValueError(
-                    f'`{name}` must be a positive number of seconds, at most '
-                    f'`threading.TIMEOUT_MAX`: `{value!r}`.'
-                )
-        if (self._thread is None):
-            raise RuntimeError('Start this `BgRunnerWatch` first.')
-        deadline = time.monotonic() + timeout
-        while not self._done.is_set():
-            if self._IsArmed():
-                return not self._done.is_set()
-            remaining = deadline - time.monotonic()
-            if (remaining <= 0):
-                return False
-            self._done.wait(min(interval, remaining))
-        return False
 
     def Wait(self) -> NamedDict:
         '''

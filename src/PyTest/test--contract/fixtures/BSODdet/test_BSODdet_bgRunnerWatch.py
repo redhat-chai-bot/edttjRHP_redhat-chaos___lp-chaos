@@ -4,12 +4,11 @@ cases, `test--suites/ts--bsod/BgRunnerWatch.py`, not isolated Python units.
 
 Each test loads a fresh copy of the helper and drives it with a fake
 `bsodDet`, whose `WatchByRunner` records the call, blocks until the test
-releases it, then returns a sentinel or raises a canned exception. The armed
-readiness check reads inert synthetic run dirs. under `tmp_path`, with the
-run dir. name pattern and ready file check of the real Fixture module. The
-process start functions of `subprocess` and `os` fail the test
-(`processGuard` of `conftest.py`). No Fixture call, runner, watcher,
-network, cluster or VM is used, and nothing is crashed.
+releases it, then returns a sentinel or raises a canned exception; paths
+are synthetic, under `tmp_path`. The process start functions of
+`subprocess` and `os` fail the test (`processGuard` of `conftest.py`). No
+Fixture call, runner, watcher, network, cluster or VM is used, and nothing
+is crashed.
 '''
 from collections.abc import Callable, Iterator
 import importlib.util
@@ -18,9 +17,8 @@ import os
 from pathlib import Path
 import re
 import threading
-import time
 from types import ModuleType, SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
@@ -35,13 +33,8 @@ THREAD_NAME = 'bsodDet-bgRunnerWatch'
 NS = 'synthetic-ns'
 VM_NAME = 'synthetic-vm'
 ARMED_ENV = 'BSOD_DET__ARMED__TIMEOUT'
-RUN_ID = '20261229T000000Z-watch-4242-17'
-EARLIER_RUN_ID = '20261228T000000Z-watch-7-1'
 # A safety net only: each test releases the fake itself.
 LIMIT = 30
-# A short `WaitArmed` for a watcher that must not be taken as armed.
-SHORT = 0.05
-TICK = 0.01
 
 
 class SyntheticBlockError(Exception):
@@ -55,9 +48,9 @@ class SyntheticBaseError(BaseException):
 class FakeBSODdet:
     '''
     A stand-in `bsodDet`. Its `WatchByRunner` records the call, its thread
-    and the environment it sees, runs `onCall`, if set, blocks until
-    `release` is set, then raises `err`, if set, or returns the sentinel
-    `result`. Its `Watch` only records a call.
+    and the environment it sees, blocks until `release` is set, then raises
+    `err`, if set, or returns the sentinel `result`. Its `Watch` only records
+    a call.
     '''
 
     def __init__(self) -> None:
@@ -69,7 +62,6 @@ class FakeBSODdet:
         self.finished = threading.Event()
         self.result = object()
         self.err: BaseException | None = None
-        self.onCall: Callable[[], object] | None = None
 
     def Watch(self, *args: Any, **kwArgs: Any) -> None:
         self.watchCalls.append((args, kwArgs))
@@ -77,7 +69,6 @@ class FakeBSODdet:
     def WatchByRunner(self, vmName: str, **fxtCfgArgs: Any) -> object:
         self.calls.append((vmName, fxtCfgArgs, threading.current_thread()))
         self.environs.append(Environ())
-        if (self.onCall is not None): self.onCall()
         self.called.set()
         if not self.release.wait(LIMIT):
             raise AssertionError('The fake `WatchByRunner` was not released.')
@@ -155,15 +146,6 @@ def HelperThreads() -> list[threading.Thread]:
         thread for thread in threading.enumerate()
         if (thread.name == THREAD_NAME)
     ]
-
-
-def WriteRun(artRoot: Path, runID: str, ready: str | None = None) -> Path:
-    '''A synthetic runner run dir., with a ready file holding `ready`.'''
-    outDir = artRoot / runID
-    outDir.mkdir()
-    if (ready is not None):
-        (outDir / 'watcher-ready').write_text(ready, encoding='utf-8')
-    return outDir
 
 
 def test_ImportInitAndEnter_StartNothing(
@@ -325,6 +307,12 @@ def test_Wait_ReraisesTheExactErrorOfTheCall(
             assert (excInfo.value is err)
     # Retrieved by `Wait`: the exit raises nothing more.
     assert (len(fake.calls) == 1)
+    # The call that raised freed the process lock: another one starts.
+    other = FakeBSODdet()
+    other.release.set()
+    with New(helper, other, artRoot) as watch:
+        watch.Start()
+        assert (watch.Wait() is other.result)
 
 
 def test_Exit_RaisesAnErrorOfTheCallNoWaitRetrieved(
@@ -478,7 +466,7 @@ def test_Start_ReleasesTheProcessLockWhenTheThreadCannotStart(
         assert (watch.Wait() is fake.result)
 
 
-def test_WaitAndWaitArmed_RefuseBeforeStart(
+def test_Wait_RefusesBeforeStart(
     helper: ModuleType,
     fake: FakeBSODdet,
     artRoot: Path,
@@ -486,203 +474,42 @@ def test_WaitAndWaitArmed_RefuseBeforeStart(
     with New(helper, fake, artRoot) as watch:
         with pytest.raises(RuntimeError, match='Start this'):
             watch.Wait()
-        with pytest.raises(RuntimeError, match='Start this'):
-            watch.WaitArmed(SHORT, interval=TICK)
     assert (fake.calls == [])
 
 
-@pytest.mark.parametrize(('timeout', 'interval'), [
-    pytest.param(0, TICK, id='zeroTimeout'),
-    pytest.param(-1, TICK, id='negativeTimeout'),
-    pytest.param(float('inf'), TICK, id='infiniteTimeout'),
-    pytest.param(float('nan'), TICK, id='nanTimeout'),
-    pytest.param(True, TICK, id='boolTimeout'),
-    pytest.param('1', TICK, id='strTimeout'),
-    pytest.param(None, TICK, id='noneTimeout'),
-    pytest.param(10**400, TICK, id='hugeIntTimeout'),
-    pytest.param(SHORT, 0, id='zeroInterval'),
-    pytest.param(SHORT, float('inf'), id='infiniteInterval'),
-    pytest.param(SHORT, threading.TIMEOUT_MAX * 2, id='intervalOverMax'),
-])
-def test_WaitArmed_RejectsAnInvalidWait(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-    timeout: Any,
-    interval: Any,
-) -> None:
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        with pytest.raises(ValueError, match='a positive number of seconds'):
-            watch.WaitArmed(timeout, interval=interval)
-        fake.release.set()
-        watch.Wait()
+def test_BgRunnerWatch_HasNoReadinessOrStopMethod(helper: ModuleType) -> None:
+    # Nothing in a shared evidence dir. ties a new run dir. to this call, so
+    #   it claims no armed readiness, and it never stops the call.
+    assert (sorted(
+        name for name in vars(helper.BgRunnerWatch) if not name.startswith('_')
+    ) == ['Start', 'Wait'])
 
 
-def test_WaitArmed_TellsTheStartFromTheArmedWatcher(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-) -> None:
-    # An earlier armed run: not the one of this call.
-    WriteRun(artRoot, EARLIER_RUN_ID, f'{EARLIER_RUN_ID}\n')
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert fake.called.wait(LIMIT)
-        # Started, but not armed yet: no run dir., then no ready file.
-        assert (watch.WaitArmed(SHORT, interval=TICK) is False)
-        outDir = WriteRun(artRoot, RUN_ID)
-        assert (watch.WaitArmed(SHORT, interval=TICK) is False)
-        (outDir / 'watcher-ready').write_text(f'{RUN_ID}\n', encoding='utf-8')
-        assert (watch.WaitArmed(LIMIT, interval=TICK) is True)
-        fake.release.set()
-        assert (watch.Wait() is fake.result)
-        # Returned: armed, but no longer watching.
-        assert (watch.WaitArmed(LIMIT, interval=TICK) is False)
-
-
-def test_WaitArmed_FalseWhenTheCallReturnsRightAfterArming(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert fake.called.wait(LIMIT)
-        [(_, _, thread)] = fake.calls
-
-        def IsArmed() -> bool:
-            '''Armed, but the call returns before the check ends.'''
-            fake.release.set()
-            thread.join(LIMIT)
-            return True
-
-        monkeypatch.setattr(watch, '_IsArmed', IsArmed)
-        assert (watch.WaitArmed(LIMIT, interval=TICK) is False)
-        assert (watch.Wait() is fake.result)
-
-
-def test_Start_ListsTheArtRootBeforeTheCall(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-) -> None:
-    # The call arms at once: its run dir. must not be in the `Start` list.
-    fake.onCall = lambda: WriteRun(artRoot, RUN_ID, f'{RUN_ID}\n')
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert (watch.WaitArmed(LIMIT, interval=TICK) is True)
-        fake.release.set()
-        assert (watch.Wait() is fake.result)
-
-
-def ReadyOfAnEarlierRun(artRoot: Path) -> None:
-    WriteRun(artRoot, RUN_ID, f'{EARLIER_RUN_ID}\n')
-
-
-def ReadyWithoutANewline(artRoot: Path) -> None:
-    WriteRun(artRoot, RUN_ID, RUN_ID)
-
-
-def ReadyAsALink(artRoot: Path) -> None:
-    outDir = WriteRun(artRoot, RUN_ID)
-    (artRoot.parent / 'ready').write_text(f'{RUN_ID}\n', encoding='utf-8')
-    (outDir / 'watcher-ready').symlink_to(artRoot.parent / 'ready')
-
-
-def RunDirAsALink(artRoot: Path) -> None:
-    target = WriteRun(artRoot.parent, RUN_ID, f'{RUN_ID}\n')
-    (artRoot / RUN_ID).symlink_to(target)
-
-
-def RunDirAsAFile(artRoot: Path) -> None:
-    (artRoot / RUN_ID).write_text(f'{RUN_ID}\n', encoding='utf-8')
-
-
-def NotARunID(artRoot: Path) -> None:
-    WriteRun(artRoot, 'synthetic-run', 'synthetic-run\n')
-
-
-def TwoNewRuns(artRoot: Path) -> None:
-    for runID in (RUN_ID, '20261229T000001Z-watch-4243-18'):
-        WriteRun(artRoot, runID, f'{runID}\n')
-
-
-@pytest.mark.parametrize('arrange', [
-    pytest.param(ReadyOfAnEarlierRun, id='readyOfAnEarlierRun'),
-    pytest.param(ReadyWithoutANewline, id='readyWithoutANewline'),
-    pytest.param(ReadyAsALink, id='readyAsALink'),
-    pytest.param(RunDirAsALink, id='runDirAsALink'),
-    pytest.param(RunDirAsAFile, id='runDirAsAFile'),
-    pytest.param(NotARunID, id='notARunID'),
-    pytest.param(TwoNewRuns, id='twoNewRuns'),
-])
-def test_WaitArmed_IgnoresEvidenceNotOfThisArmedCall(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-    arrange: Callable[[Path], None],
-) -> None:
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert fake.called.wait(LIMIT)
-        arrange(artRoot)
-        assert (watch.WaitArmed(SHORT, interval=TICK) is False)
-        fake.release.set()
-        watch.Wait()
-
-
-def test_WaitArmed_FalseWithoutAListedArtRootAtStart(
+def test_Start_ReadsNothingOfTheArtRoot(
     helper: ModuleType,
     fake: FakeBSODdet,
     tmp_path: Path,
-) -> None:
-    artRoot = tmp_path.resolve() / 'later'
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert fake.called.wait(LIMIT)
-        artRoot.mkdir()
-        WriteRun(artRoot, RUN_ID, f'{RUN_ID}\n')
-        assert (watch.WaitArmed(SHORT, interval=TICK) is False)
-        fake.release.set()
-        watch.Wait()
-
-
-def test_WaitArmed_EndsAtOnceWhenTheCallReturns(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert fake.called.wait(LIMIT)
+    # Only `WatchByRunner` checks the evidence dir.: an absent one is passed,
+    #   and nothing before it resolves or lists a path.
+    artRoot = tmp_path.resolve() / 'absent'
 
-        def IsArmed() -> bool:
-            '''Not armed, and the call returns during the next wait.'''
+    def RefuseRead(*args: Any, **kwArgs: Any) -> NoReturn:
+        pytest.fail('A path was resolved or listed.')
+
+    # A separate context: undoing it keeps `processGuard` in place.
+    with monkeypatch.context() as readGuard:
+        for (target, name) in (
+            (Path, 'resolve'), (Path, 'iterdir'), (os, 'scandir'),
+            (os, 'listdir'),
+        ):
+            readGuard.setattr(target, name, RefuseRead)
+        with New(helper, fake, artRoot) as watch:
+            watch.Start()
+            assert fake.called.wait(LIMIT)
             fake.release.set()
-            return False
-
-        monkeypatch.setattr(watch, '_IsArmed', IsArmed)
-        startTime = time.monotonic()
-        assert (watch.WaitArmed(LIMIT, interval=LIMIT) is False)
-        # Woken by the return, long before the `interval` ends.
-        assert ((time.monotonic() - startTime) < (LIMIT / 2))
-        assert (watch.Wait() is fake.result)
-
-
-def test_WaitArmed_FalseAfterARefusal(
-    helper: ModuleType,
-    fake: FakeBSODdet,
-    artRoot: Path,
-) -> None:
-    # A refusal: the call returns before any run dir. exists.
-    fake.err = err = BSODdet.RunnerWatchRefused('synthetic refusal')
-    fake.release.set()
-    with New(helper, fake, artRoot) as watch:
-        watch.Start()
-        assert (watch.WaitArmed(LIMIT, interval=LIMIT) is False)
-        with pytest.raises(BSODdet.RunnerWatchRefused) as excInfo:
-            watch.Wait()
-    assert (excInfo.value is err)
+            assert (watch.Wait() is fake.result)
+    [(_, fxtCfgArgs, _)] = fake.calls
+    assert (fxtCfgArgs['fxtInf'].bsodDetCfg.artRoot is artRoot)
+    assert not artRoot.exists()

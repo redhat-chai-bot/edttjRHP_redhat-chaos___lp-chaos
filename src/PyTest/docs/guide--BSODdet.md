@@ -72,7 +72,7 @@ holds no watcher, and the process start functions of `subprocess` and `os` fail 
 (`test--contract/fixtures/BSODdet/test_BSODdet_runner.py`) do the same for [`WatchByRunner()`](#opt-in-runner-watch), with an inert runner excerpt that
 is never run, and drive the gate of its live test with stand-ins. The background runner watch contract tests
 (`test--contract/fixtures/BSODdet/test_BSODdet_bgRunnerWatch.py`) drive the [helper](#background-runner-watch) of the `ts--bsod` tests with a fake
-`WatchByRunner()` and synthetic run directories. See the [Offline Contract Tests](../README.md#offline-contract-tests).
+`WatchByRunner()` and synthetic paths. See the [Offline Contract Tests](../README.md#offline-contract-tests).
 
 ```mermaid
 sequenceDiagram
@@ -313,8 +313,7 @@ from fixtures.BSODdet import FxtObjBSODdet
 
 def RunnerWatchDuringWorkload(fxtBSODdet: FxtObjBSODdet, ns: str, vmName: str, artRoot: Path) -> None:
     with BgRunnerWatch(fxtBSODdet.bsodDet, vmName, ns=ns, artRoot=artRoot, armedTimeout=900) as watch:
-        watch.Start()  # Returns at once: only its background thread started.
-        assert watch.WaitArmed(2400)  # Armed, and the call not returned, at this check.
+        watch.Start()  # Returns at once: only its background thread started, not armed.
         RunAuthorizedWorkload()  # Test specific, not provided by the helper.
         run = watch.Wait()  # The exact `WatchByRunner()` result.
     assert (run.outcome in ('capture', 'noCrash'))
@@ -324,13 +323,11 @@ def RunnerWatchDuringWorkload(fxtBSODdet: FxtObjBSODdet, ns: str, vmName: str, a
     returns at once, which means only that its background thread started, not that the call was entered, its checks passed, the runner started or the
     watcher armed. The helper adds no gate of its own: select and gate a test that uses it as explicitly as the live test above, and set the same opt-in
     and cluster approval.
-  - Armed readiness: `WaitArmed(timeout)` checks, every `interval` (default: 5 seconds), for exactly one new runner run directory in the resolved
-    `artRoot` (absent at `Start()`), not a symbolic link, and its `watcher-ready` file holding its run ID, as `WatchByRunner()` reads `isReady`. It
-    returns `True` only if the watcher armed and the call had not returned at that check, a snapshot only: the call can return at any time, e.g. after a
-    capture or at the end of the armed window. It returns `False` after a refusal or a failure before arming, at the end of `timeout`, or if `Start()`
-    could not list `artRoot`. Allow in `timeout` for the runner preflight (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds), its bounded `oc`
-    checks and domain patch, and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds), or the values the Fixture Configuration sets. The
-    verified result is the `isReady` and `outcome` that `Wait()` returns.
+  - No armed readiness: the helper does not tell when the watcher arms. It does not learn the run ID of the runner during the call, so nothing ties a
+    new run directory in the shared persistent evidence directory to this call (another run, of this or another process or host, can write there),
+    and it claims no readiness. A workload started right after `Start()` can run before the watcher armed, e.g. during the runner preflight
+    (`BSOD_DET__PREFLIGHT__TIMEOUT`, default: 1800 seconds) and the watcher start (`BSOD_DET__READY__TIMEOUT`, default: 300 seconds). After the call,
+    `Wait()` returns its `isReady` and `outcome`, with the limits of `WatchByRunner()` above (one watch at a time in `artRoot`).
   - Armed observation window: `armedTimeout`, an `int` of 1 to 999999999 seconds (as the runner accepts), is passed for that call only, as the
     `bsodDetEnv` `BSOD_DET__ARMED__TIMEOUT` over the Fixture Configuration, without changing `os.environ`. Another value raises `ValueError`, and an
     `artRoot` that is not a `Path` raises `TypeError`, when the `BgRunnerWatch` is constructed. It bounds only the armed observation, not the call:
@@ -339,10 +336,11 @@ def RunnerWatchDuringWorkload(fxtBSODdet: FxtObjBSODdet, ns: str, vmName: str, a
   - Result and errors: `Wait()` returns the exact `WatchByRunner()` result, or raises the exact exception of the call, e.g. `RunnerWatchRefused`.
   - No on-demand stop: the helper never stops or interrupts the call, e.g. a capture in progress: it has no stop method and sends no signal. A signal
     sent to the process group of the test, e.g. Ctrl-C on a terminal, still reaches the runner, which runs in that group: the runner of Tools pull
-    request #24 (commit `0ff4997`) then exits and asks its watcher to stop. The `with` block exit waits for the call without a time limit, also when
-    the block raises, e.g. on a failed assertion: the block exception then propagates, with a note naming an exception of the call that no `Wait()`
-    retrieved, which is also logged; otherwise the exit raises it. Only a `KeyboardInterrupt` (e.g. Ctrl-C) ends that wait early. The thread is not a
-    daemon, so Python does not exit before the call returns.
+    request #24 (commit `0ff4997`) then asks its preflight or watcher to stop, waits for it and exits. The `with` block exit waits for the call without
+    a time limit, also when the block raises, e.g. on a failed assertion: the block exception then propagates, with a note naming an exception of the
+    call that no `Wait()` retrieved, which is also logged; otherwise the exit raises it. Only a `KeyboardInterrupt` (e.g. Ctrl-C) ends that wait early.
+    The thread is not a daemon, so a normal Python exit waits for the call; a further `KeyboardInterrupt` at that exit, or a killed process, ends it
+    without waiting, which can leave the per-run kubeconfig behind, as for `WatchByRunner()`.
   - One at a time: a `BgRunnerWatch` is single use. `Start()` raises `RuntimeError` outside its `with` block, when called again, and while the call of
     another `BgRunnerWatch` of the process has not returned, as `WatchByRunner()` takes the one new run directory in `artRoot` as its own and its opt-in
     names one VM. It does not see a `WatchByRunner()` call made without it.

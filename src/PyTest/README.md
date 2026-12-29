@@ -232,9 +232,9 @@ runs only when a detector is installed at the default install path.
 
 The `ts--bsod` background runner watch contracts are in
 [`test--contract/fixtures/BSODdet/test_BSODdet_bgRunnerWatch.py`](test--contract/fixtures/BSODdet/test_BSODdet_bgRunnerWatch.py). They drive the
-helper `BgRunnerWatch` with a fake `WatchByRunner()` that blocks until the test releases it, and synthetic run directories under `tmp_path`. They
-check that nothing starts before `Start()`, that it returns while the call runs, the per-call armed observation window and the refusal of invalid
-ones, the exact result or exception, the armed readiness check, single use and one call per process at a time, and the join at the `with` block
+helper `BgRunnerWatch` with a fake `WatchByRunner()` that blocks until the test releases it, and synthetic paths under `tmp_path`. They check that
+nothing starts before `Start()`, that it returns while the call runs, the per-call armed observation window and the refusal of invalid ones, the
+exact result or exception, that it has no readiness or stop method, single use and one call per process at a time, and the join at the `with` block
 exit, which raises, or notes and logs, an exception of the call that no `Wait()` retrieved.
 
 The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
@@ -272,8 +272,9 @@ Markers in `ts--bsod/`:
     twice and the evidence directory is given; see [the guide](docs/guide--BSODdet.md#opt-in-runner-watch).
 
 The `ts--bsod/` helper [`BgRunnerWatch.py`](test--suites/ts--bsod/BgRunnerWatch.py) is not a test: it makes one `WatchByRunner()` call in the background,
-so a test can run its own workload during the watch. Its armed observation window bounds only the observation, not the call, and the helper has no
-on-demand stop: it never stops the call early; see the guide's [Background Runner Watch](docs/guide--BSODdet.md#background-runner-watch).
+so a test can run its own workload during the watch. Its armed observation window bounds only the observation, not the call, the helper has no
+on-demand stop (it never stops the call early), and it does not tell when the watcher arms; see the guide's
+[Background Runner Watch](docs/guide--BSODdet.md#background-runner-watch).
 
 Markers in the `ts--CNV/`:
   - `cnv__cdi`: [CDI clone resiliency tests](test--suites/ts--CNV/test_CDIcloneResiliency.py) clone a PVC with all-default DataVolume settings, and across
