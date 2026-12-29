@@ -230,6 +230,13 @@ The `fxtBSODdet` runner contracts are in
 outcome classification on fabricated evidence, and drive the gate and verdict of the live runner test with stand-ins. Their installed-runner check
 runs only when a detector is installed at the default install path.
 
+The `ts--bsod` background runner watch contracts are in
+[`test--contract/fixtures/BSODdet/test_BSODdet_bgRunnerWatch.py`](test--contract/fixtures/BSODdet/test_BSODdet_bgRunnerWatch.py). They drive the
+helper `BgRunnerWatch` with a fake `WatchByRunner()` that blocks until the test releases it, and synthetic run directories under `tmp_path`. They
+check that nothing starts before `Start()`, that it returns while the call runs, the per-call armed observation window and the refusal of invalid
+ones, the exact result or exception, the armed readiness check, single use and one call per process at a time, and the join at the `with` block
+exit, which raises, or notes and logs, an exception of the call that no `Wait()` retrieved.
+
 The `fxtKrkn` setup contracts are in [`test--contract/test_Krkn_setup.py`](test--contract/test_Krkn_setup.py). They run `setup--fxt--Krkn.sh` on a
 synthetic archive served by an inert local `curl` stand-in, with inert `pip` and `envsubst` stand-ins and no network, and need `bash`, GNU `tar`, `gzip`
 and GNU coreutils. They check the archive URL and the reuse of existing trees, and run no Krkn code.
@@ -263,6 +270,10 @@ Markers in `ts--bsod/`:
   - `bsod__runner`: The [opt-in runner watch](test--suites/ts--bsod/test_BSODdetRunner.py) watches one authorized disposable VM passively through the BSOD
     Detector pipeline runner, which also changes the VM crash policy. It runs only when `-m bsod__runner` is the whole mark expression, the VM is named
     twice and the evidence directory is given; see [the guide](docs/guide--BSODdet.md#opt-in-runner-watch).
+
+The `ts--bsod/` helper [`BgRunnerWatch.py`](test--suites/ts--bsod/BgRunnerWatch.py) is not a test: it makes one `WatchByRunner()` call in the background,
+so a test can run its own workload during the watch. Its armed observation window bounds only the observation, not the call, and the helper has no
+on-demand stop: it never stops the call early; see the guide's [Background Runner Watch](docs/guide--BSODdet.md#background-runner-watch).
 
 Markers in the `ts--CNV/`:
   - `cnv__cdi`: [CDI clone resiliency tests](test--suites/ts--CNV/test_CDIcloneResiliency.py) clone a PVC with all-default DataVolume settings, and across
