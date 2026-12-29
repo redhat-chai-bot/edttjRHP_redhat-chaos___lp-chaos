@@ -18,8 +18,9 @@ not provision VMs or automatically undo scenario effects. The test must prepare 
     trusted sources of both trees, unset the source overrides (or set them to the trusted values), then run `bash setup--fxt--Krkn.sh 1` from the PyTest root:
     it removes both directories, extracts them again and installs their `requirements.txt` again (`./setup.sh <devInst> 1` does the same, and also forces
     a clean install of the other fixture installs, e.g. the benchmark-runner virtual environment). The trees are replaced one after the other, so if it
-    fails, rerun it until it succeeds. Python packages installed from a replaced tree's `requirements.txt` can stay installed: `pip` uninstalls nothing,
-    and keeps an installed version that already satisfies the trusted requirements. Use a new Python environment to drop them.
+    fails, rerun it until it succeeds. Python packages installed from a replaced tree's `requirements.txt` can stay installed: `pip install -U` installs
+    the newest available version that the trusted `requirements.txt` allows for each package it lists (uninstalling a replaced version), by default changes
+    their dependencies only where needed, and uninstalls no unrelated package. Use a new Python environment to drop such leftovers.
   - GNU `envsubst` must be on `PATH`: the runner renders the scenario and config templates with it. It is a host binary, not a Python package, and `setup.sh`
     does not install it: `setup--fxt--Krkn.sh` exits early, before any download, whenever the command is missing (it checks presence only, not the GNU
     implementation). Install it with, e.g., `dnf install /usr/bin/envsubst` (DNF installs the package that provides that file) or

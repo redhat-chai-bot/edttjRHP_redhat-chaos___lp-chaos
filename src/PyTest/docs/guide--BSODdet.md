@@ -146,7 +146,8 @@ def test_WatchDuringWorkload(fxtBSODdet: FxtObjBSODdet, tmp_path: Path) -> None:
             )),
         )
         while not (readyFile.exists() or watch.done()): time.sleep(5)
-        assert readyFile.exists()  # Armed, rather than ended early.
+        # Armed and `watch` not done at this check: the watcher can end any time.
+        assert (readyFile.exists() and not watch.done())
         RunAuthorizedWorkload()  # Test specific, not provided by the fixture.
         run = watch.result()
     assert (run.summary is not None)  # The watcher wrote its verdict.
@@ -177,7 +178,9 @@ acceptance test. See the complete [Fixture Configuration and Parametrization, an
     `BSOD_DET__EVIDENCE__VOLUME_KIND` (or their options): the preflight requires them. The preflight time limit is 300 seconds
     (`BSOD_DET__PREFLIGHT__TIMEOUT`; the runner uses 1800).
   - The `Watch` blocks until the watcher exits. To observe a workload, call it from another thread, and start the workload once the watcher is armed: pass
-    a new `--ready-file` path per call, as above, and wait until the watcher creates that file or ends. It never removes an existing file.
+    a new `--ready-file` path per call, as above, wait until the watcher creates that file or ends, then check that the file exists and the call has not
+    returned. That check is a snapshot only, not a guarantee that the watcher still runs: it can end at any time, including during the workload. The
+    watcher never removes an existing ready file.
 
 
 ## Results, Side Effects and Artifacts

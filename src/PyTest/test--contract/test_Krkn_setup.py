@@ -100,17 +100,27 @@ def SetupRun(tmp_path: Path) -> SimpleNamespace:
     )
 
 
-def test_SetupFxtKrkn_PercentEncodesHashOnlyInArchiveURL(
+@pytest.mark.parametrize(('gitRef', 'urlRef'), [
+    pytest.param('fix/#1#2', 'fix/%231%232', id='hash'),
+    # `curl` would expand the braces as a URL glob into two other refs.
+    pytest.param('feature{one,two}', 'feature%7Bone,two%7D', id='braces'),
+    pytest.param(
+        'fix/{1}{2}#3', 'fix/%7B1%7D%7B2%7D%233', id='slashBracesHash',
+    ),
+])
+def test_SetupFxtKrkn_PercentEncodesHashAndBracesOnlyInArchiveURL(
     setupRun: SimpleNamespace,
+    gitRef: str,
+    urlRef: str,
 ) -> None:
     proc = setupRun.Run('-1', **{
         f'{ENV_PFX}__SETUP__GIT_URL_NS__KRKN': 'https://example.invalid/fork',
-        f'{ENV_PFX}__SETUP__GIT_REF__KRKN': 'fix/#1#2',
+        f'{ENV_PFX}__SETUP__GIT_REF__KRKN': gitRef,
     })
     assert (proc.returncode == 0), proc.stderr
     assert (setupRun.LogLines(setupRun.logs.curl) == sorted([
         f'-fsSL {DEF__GIT_URL_NS}/krkn-hub/archive/main.tar.gz',
-        '-fsSL https://example.invalid/fork/krkn/archive/fix/%231%232.tar.gz',
+        f'-fsSL https://example.invalid/fork/krkn/archive/{urlRef}.tar.gz',
     ]))
     for instPath in vars(setupRun.instPaths).values():
         assert (instPath / 'marker').is_file()

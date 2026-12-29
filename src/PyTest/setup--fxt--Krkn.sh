@@ -44,7 +44,7 @@ set -euxo pipefail; shopt -s inherit_errexit
 typeset -i mode="${1:--1}"; (($#)) && shift
 
 typeset gitURLns= gitRepo= gitRef=
-typeset srcURL= instPath= pfxTree=
+typeset srcURL= urlRef= instPath= pfxTree=
 typeset -i doInst=0
 typeset -a eArr=()
 typeset -A instInfoArr=(
@@ -74,9 +74,12 @@ command -v envsubst 1> /dev/null || {
 for gitRepo in "${!instInfoArr[@]}"; do
     eval "eArr=${instInfoArr[${gitRepo}]}"
     gitURLns="${eArr[0]}"; gitRef="${eArr[1]}"; instPath="${eArr[2]%/}"
-    # Git allows `#` in a ref, but a URL fragment starts with it and is not
-    #   sent, so percent-encode it in the URL only (no other character).
-    srcURL="${gitURLns}/${gitRepo}/archive/${gitRef//\#/%23}.tar.gz"
+    # Git allows `#`, `{` and `}` in a ref, but a URL fragment starts with
+    #   `#` and is not sent, and `curl` expands `{...}` as a URL glob, so
+    #   percent-encode them in the URL only (no other character).
+    urlRef="${gitRef//\#/%23}"; urlRef="${urlRef//\{/%7B}"
+    urlRef="${urlRef//\}/%7D}"
+    srcURL="${gitURLns}/${gitRepo}/archive/${urlRef}.tar.gz"
     # GitHub prefixes each archive member with `<gitRepo>-<gitRef>` (with `/`
     #   replaced by `-` and strip leaving `v` in vX[.Y[.Z]]).
     # A caveat with using commit SHA as `gitRef`, a full 40 char. SHA MUST be
